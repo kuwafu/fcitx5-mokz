@@ -25,6 +25,11 @@ if(MOKZ_BUILD_IPC)
     add_executable(test_ipc_protocol test_ipc_protocol.cpp)
     target_link_libraries(test_ipc_protocol PRIVATE mokz_ipc)
     mokz_configure_test_target(test_ipc_protocol)
+
+    # TSF キー変換・OnTestKeyDown ミラーキャッシュ・候補ウィンドウ配置クランプの単体テスト
+    add_executable(test_tsf_logic test_tsf_logic.cpp)
+    target_link_libraries(test_tsf_logic PRIVATE mokz_tsf_logic)
+    mokz_configure_test_target(test_tsf_logic)
 endif()
 
 if(MOKZ_BUILD_CORE AND MOKZ_BUILD_IPC)

@@ -40,11 +40,17 @@ if(WIN32)
     set(_MOKZ_DEFAULT_WIN_CLI ON)
 endif()
 
+set(_MOKZ_DEFAULT_WIN_TSF OFF)
+if(WIN32)
+    set(_MOKZ_DEFAULT_WIN_TSF ON)
+endif()
+
 option(MOKZ_BUILD_CORE       "Build platform-agnostic mokz_core library"         ${_MOKZ_DEFAULT_CORE})
 option(MOKZ_BUILD_FCITX5     "Build Linux Fcitx5 addon frontend"                 ${_MOKZ_DEFAULT_FCITX5})
 option(MOKZ_BUILD_IPC        "Build mokz_ipc library (protocol + Win32 pipe)"    ON)
 option(MOKZ_BUILD_WIN_SERVER "Build Windows x64 mokz_server.exe"                 ${_MOKZ_DEFAULT_WIN_SERVER})
 option(MOKZ_BUILD_WIN_CLI    "Build Windows x64/x86 mokz_ipc_cli.exe"            ${_MOKZ_DEFAULT_WIN_CLI})
+option(MOKZ_BUILD_WIN_TSF    "Build Windows x64/x86 mokz_tsf_*.dll (TSF TIP)"    ${_MOKZ_DEFAULT_WIN_TSF})
 option(MOKZ_BUILD_TESTS      "Build unit and multithreaded tests"                ON)
 
 # Linux 向け再現ビルド用パス正規化とベースライン最適化フラグ
@@ -91,6 +97,10 @@ endif()
 
 if(MOKZ_BUILD_WIN_CLI)
     add_subdirectory(frontends/windows/cli)
+endif()
+
+if(MOKZ_BUILD_IPC OR MOKZ_BUILD_WIN_TSF)
+    add_subdirectory(frontends/windows/tsf)
 endif()
 
 if(MOKZ_BUILD_TESTS)

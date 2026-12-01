@@ -1,0 +1,183 @@
+#include "mokz/tsf/key_translator.hpp"
+
+namespace mokz::tsf {
+
+bool isPureModifierKey(std::uint16_t vk) noexcept {
+    switch (vk) {
+    case kVkShift:
+    case kVkControl:
+    case kVkMenu:
+    case kVkLShift:
+    case kVkRShift:
+    case kVkLControl:
+    case kVkRControl:
+    case kVkLMenu:
+    case kVkRMenu:
+    case kVkLWin:
+    case kVkRWin:
+    case kVkCapital:
+    case kVkNumLock:
+    case kVkScroll:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool isImeToggleKey(const RawKeyInput& raw) noexcept {
+    if (raw.winDown) return false;
+
+    // JIS 106/109 キーボードの半角/全角キー（VK_DBE_SBCSCHAR / VK_DBE_DBCSCHAR / VK_KANJI）
+    if (!raw.ctrlDown && !raw.altDown &&
+        (raw.vk == kVkDbeSbcsChar || raw.vk == kVkDbeDbcsChar || raw.vk == kVkKanji)) {
+        return true;
+    }
+
+    // US 101/104 キーボードの標準 IME トグル: Alt + ` (VK_OEM_3)
+    if (raw.altDown && !raw.ctrlDown && raw.vk == kVkOem3) {
+        return true;
+    }
+
+    return false;
+}
+
+bool translateRawKeyToIpc(const LocalMirrorState& mirror,
+                          const RawKeyInput& raw,
+                          ipc::KeyEvent& outKey) noexcept {
+    outKey = ipc::KeyEvent{};
+
+    if (isPureModifierKey(raw.vk) || raw.winDown || raw.altDown) {
+        return false;
+    }
+
+    std::uint8_t mods = ipc::kModNone;
+    if (raw.shiftDown) mods |= ipc::kModShift;
+    if (raw.ctrlDown)  mods |= ipc::kModCtrl;
+    if (raw.altDown)   mods |= ipc::kModAlt;
+
+    // Ctrl 併用は変換候補の履歴削除 (Ctrl+D) のみ許可し、Ctrl+C/V/S/A 等は即通過させる
+    if (raw.ctrlDown) {
+        if (!raw.shiftDown && mirror.hasComposition && mirror.candidateVisible &&
+            (raw.vk == 'D' || raw.unicodeChar == 'd' || raw.unicodeChar == 'D')) {
+            outKey.code      = ipc::KeyCode::PrintableAscii;
+            outKey.modifiers = ipc::kModCtrl;
+            outKey.ascii     = 'd';
+            return true;
+        }
+        return false;
+    }
+
+    switch (raw.vk) {
+    case kVkSpace:
+        outKey = ipc::KeyEvent{ipc::KeyCode::Space, mods, 0};
+        return true;
+    case kVkReturn:
+        outKey = ipc::KeyEvent{ipc::KeyCode::Enter, mods, 0};
+        return true;
+    case kVkTab:
+        outKey = ipc::KeyEvent{ipc::KeyCode::Tab, mods, 0};
+        return true;
+    case kVkEscape:
+        outKey = ipc::KeyEvent{ipc::KeyCode::Escape, mods, 0};
+        return true;
+    case kVkBack:
+        outKey = ipc::KeyEvent{ipc::KeyCode::BackSpace, mods, 0};
+        return true;
+    case kVkDelete:
+        outKey = ipc::KeyEvent{ipc::KeyCode::Delete, mods, 0};
+        return true;
+    case kVkLeft:
+        outKey = ipc::KeyEvent{ipc::KeyCode::Left, mods, 0};
+        return true;
+    case kVkRight:
+        outKey = ipc::KeyEvent{ipc::KeyCode::Right, mods, 0};
+        return true;
+    case kVkUp:
+        outKey = ipc::KeyEvent{ipc::KeyCode::Up, mods, 0};
+        return true;
+    case kVkDown:
+        outKey = ipc::KeyEvent{ipc::KeyCode::Down, mods, 0};
+        return true;
+    case kVkPrior:
+        outKey = ipc::KeyEvent{ipc::KeyCode::PageUp, mods, 0};
+        return true;
+    case kVkNext:
+        outKey = ipc::KeyEvent{ipc::KeyCode::PageDown, mods, 0};
+        return true;
+    case kVkF6:
+        outKey = ipc::KeyEvent{ipc::KeyCode::F6, mods, 0};
+        return true;
+    case kVkF7:
+        outKey = ipc::KeyEvent{ipc::KeyCode::F7, mods, 0};
+        return true;
+    case kVkF8:
+        outKey = ipc::KeyEvent{ipc::KeyCode::F8, mods, 0};
+        return true;
+    case kVkF9:
+        outKey = ipc::KeyEvent{ipc::KeyCode::F9, mods, 0};
+        return true;
+    case kVkF10:
+        outKey = ipc::KeyEvent{ipc::KeyCode::F10, mods, 0};
+        return true;
+    default:
+        break;
+    }
+
+    // テンキー 1..9 は変換中の候補選択にも利用可能にする
+    if (raw.vk >= kVkNumpad1 && raw.vk <= kVkNumpad9) {
+        const auto digit = static_cast<std::uint8_t>('1' + (raw.vk - kVkNumpad1));
+        outKey = ipc::KeyEvent{ipc::KeyCode::PrintableAscii, mods, digit};
+        return true;
+    }
+
+    // 印字可能 ASCII (0x21..0x7E; 0x20 は kVkSpace で処理済み)
+    if (raw.unicodeChar >= 0x21u && raw.unicodeChar <= 0x7Eu) {
+        outKey = ipc::KeyEvent{
+            ipc::KeyCode::PrintableAscii,
+            mods,
+            static_cast<std::uint8_t>(raw.unicodeChar),
+        };
+        return true;
+    }
+
+    return false;
+}
+
+KeyDecision classifyKeyEvent(const LocalMirrorState& mirror,
+                             const RawKeyInput& raw,
+                             ipc::KeyEvent& outKey) noexcept {
+    outKey = ipc::KeyEvent{};
+
+    // 1. IME ON/OFF トグルは状態に関わらず最優先でローカル処理
+    if (isImeToggleKey(raw)) {
+        return KeyDecision::ToggleImeOpenClose;
+    }
+
+    // 2. IME OFF かつ未変換中は IPC なしで全キー即通過
+    if (!mirror.imeOpen && !mirror.hasComposition) {
+        return KeyDecision::PassThrough;
+    }
+
+    // 3. キー変換（非対象キー・修飾単独・ショートカットは IPC なしで即通過）
+    if (!translateRawKeyToIpc(mirror, raw, outKey)) {
+        return KeyDecision::PassThrough;
+    }
+
+    // 4. 未変換中 (hasComposition == false):
+    //    MokzSession は未変換中に印字可能 ASCII しか消費しないため、
+    //    Space/Enter/矢印/BS/Esc/F6..F10 等は IPC なしで即通過させ、
+    //    印字可能 ASCII のみ OnTestKeyDown でローカル Eat -> OnKeyDown で 1 往復 KEY_EVENT を送る。
+    if (!mirror.hasComposition) {
+        if (outKey.code == ipc::KeyCode::PrintableAscii &&
+            (outKey.modifiers & (ipc::kModCtrl | ipc::kModAlt)) == 0) {
+            return KeyDecision::EatLocallyThenKey;
+        }
+        return KeyDecision::PassThrough;
+    }
+
+    // 5. 変換・入力中 (hasComposition == true):
+    //    サーバーへ TEST_KEY_EVENT / KEY_EVENT を送信して正確な状態機械判定を行う。
+    return KeyDecision::QueryServerTestKey;
+}
+
+} // namespace mokz::tsf

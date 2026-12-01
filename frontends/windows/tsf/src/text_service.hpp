@@ -1,0 +1,145 @@
+#pragma once
+
+// Mokz TSF Text Input Processor (CTextService):
+// - ITfTextInputProcessorEx (ActivateEx 遅延初期化 — DllMain Loader Lock 完全回避)
+// - ITfThreadMgrEventSink   (フォーカス移動時の候補非表示＆未確定文字確定)
+// - ITfKeyEventSink         (ローカルミラーキャッシュによる OnTestKeyDown IPC 最適化)
+// - ITfCompositionSink      (外部 Composition 終了時のサーバー状態同期)
+// - ITfDisplayAttributeProvider (入力下線・フォーカス文節太線・非フォーカス文節細線)
+// - ITfCompartmentEventSink (GUID_COMPARTMENT_KEYBOARD_OPENCLOSE 連動)
+
+#include "candidate_window.hpp"
+#include "com_ptr.hpp"
+#include "mokz/ipc/messages.hpp"
+#include "mokz/ipc/pipe_client.hpp"
+#include "mokz/tsf/key_translator.hpp"
+#include "tsf_compat.hpp"
+
+#include <atomic>
+#include <cstdint>
+#include <memory>
+
+namespace mokz::tsf {
+
+class CTextService final
+    : public ITfTextInputProcessorEx,
+      public ITfThreadMgrEventSink,
+      public ITfKeyEventSink,
+      public ITfCompositionSink,
+      public ITfDisplayAttributeProvider,
+      public ITfCompartmentEventSink {
+public:
+    CTextService() noexcept;
+    ~CTextService() noexcept;
+
+    CTextService(const CTextService&) = delete;
+    CTextService& operator=(const CTextService&) = delete;
+
+    // IUnknown
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppvObj) override;
+    STDMETHODIMP_(ULONG) AddRef() override;
+    STDMETHODIMP_(ULONG) Release() override;
+
+    // ITfTextInputProcessor
+    STDMETHODIMP Activate(ITfThreadMgr* ptim, TfClientId tid) override;
+    STDMETHODIMP Deactivate() override;
+
+    // ITfTextInputProcessorEx
+    STDMETHODIMP ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD dwFlags) override;
+
+    // ITfThreadMgrEventSink
+    STDMETHODIMP OnInitDocumentMgr(ITfDocumentMgr* pdim) override;
+    STDMETHODIMP OnUninitDocumentMgr(ITfDocumentMgr* pdim) override;
+    STDMETHODIMP OnSetFocus(ITfDocumentMgr* pdimFocus, ITfDocumentMgr* pdimPrevFocus) override;
+    STDMETHODIMP OnPushContext(ITfContext* pic) override;
+    STDMETHODIMP OnPopContext(ITfContext* pic) override;
+
+    // ITfKeyEventSink
+    STDMETHODIMP OnSetFocus(BOOL fForeground) override;
+    STDMETHODIMP OnTestKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lParam, BOOL* pfEaten) override;
+    STDMETHODIMP OnTestKeyUp(ITfContext* pic, WPARAM wParam, LPARAM lParam, BOOL* pfEaten) override;
+    STDMETHODIMP OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lParam, BOOL* pfEaten) override;
+    STDMETHODIMP OnKeyUp(ITfContext* pic, WPARAM wParam, LPARAM lParam, BOOL* pfEaten) override;
+    STDMETHODIMP OnPreservedKey(ITfContext* pic, REFGUID rguid, BOOL* pfEaten) override;
+
+    // ITfCompositionSink
+    STDMETHODIMP OnCompositionTerminated(TfEditCookie ecWrite, ITfComposition* pComposition) override;
+
+    // ITfDisplayAttributeProvider
+    STDMETHODIMP EnumDisplayAttributeInfo(IEnumTfDisplayAttributeInfo** ppEnum) override;
+    STDMETHODIMP GetDisplayAttributeInfo(REFGUID guid, ITfDisplayAttributeInfo** ppInfo) override;
+
+    // ITfCompartmentEventSink
+    STDMETHODIMP OnChange(REFGUID rguid) override;
+
+private:
+    bool initDisplayAttributeAtoms() noexcept;
+    bool initThreadMgrEventSink() noexcept;
+    void uninitThreadMgrEventSink() noexcept;
+    bool initKeyEventSink() noexcept;
+    void uninitKeyEventSink() noexcept;
+    bool initCompartmentSink() noexcept;
+    void uninitCompartmentSink() noexcept;
+
+    bool readKeyboardOpenClose(bool& outOpen) const noexcept;
+    void writeKeyboardOpenClose(bool open) noexcept;
+    void syncConversionModeCompartment(bool open) noexcept;
+    bool isContextKeyboardDisabled(ITfContext* pic) const noexcept;
+
+    RawKeyInput buildRawKeyInput(WPARAM wParam, LPARAM lParam) const noexcept;
+
+    // IPC セッション管理・フェイルセーフ
+    bool ensureRemoteSession() noexcept;
+    void toggleImeOpenClose(ITfContext* pic);
+    void commitOnFocusLoss(ITfContext* prevContext);
+    void handleServerFailure(ITfContext* pic) noexcept;
+    void onCandidateClicked(std::uint32_t globalIndex);
+
+    // ITfEditSession スケジューリング＆実行（すべて TF_ES_ASYNCDONTCARE | TF_ES_READWRITE）
+    void scheduleApplySnapshot(ITfContext* pic, const ipc::SessionSnapshot& snap);
+    void scheduleFailSafeEndComposition(ITfContext* pic) noexcept;
+
+    HRESULT applySnapshotInEditSession(ITfContext* pic,
+                                       TfEditCookie ec,
+                                       const ipc::SessionSnapshot& snap);
+    HRESULT failSafeEndCompositionInEditSession(ITfContext* pic, TfEditCookie ec) noexcept;
+
+    void clearDisplayAttribute(ITfContext* pic, TfEditCookie ec, ITfRange* range) const noexcept;
+    void applySegmentDisplayAttributes(ITfContext* pic,
+                                       TfEditCookie ec,
+                                       ITfRange* compRange,
+                                       ipc::ImeMode mode,
+                                       const std::vector<ipc::PreeditSegment>& segments,
+                                       ComPtr<ITfRange>& outAnchorRange) const noexcept;
+    bool queryTargetScreenRect(ITfContext* pic,
+                               TfEditCookie ec,
+                               ITfRange* anchorRange,
+                               RECT& outRect) const noexcept;
+
+    std::atomic<LONG> refCount_{1};
+
+    ComPtr<ITfThreadMgr>   threadMgr_;
+    TfClientId             clientId_      = TF_CLIENTID_NULL;
+    DWORD                  activateFlags_ = 0;
+    bool                   active_        = false;
+
+    DWORD                  threadMgrSinkCookie_   = TF_INVALID_COOKIE;
+    DWORD                  openCloseSinkCookie_   = TF_INVALID_COOKIE;
+    bool                   keyEventSinkAdvised_   = false;
+    ComPtr<ITfCompartment> openCloseCompartment_;
+
+    TfGuidAtom atomInput_           = TF_INVALID_GUIDATOM;
+    TfGuidAtom atomTargetConverted_ = TF_INVALID_GUIDATOM;
+    TfGuidAtom atomConverted_       = TF_INVALID_GUIDATOM;
+
+    ComPtr<ITfContext>     focusedContext_;
+    ComPtr<ITfComposition> composition_;
+
+    // 遅延初期化される IPC クライアント・ローカルキャッシュ・候補ウィンドウ
+    std::unique_ptr<ipc::PipeClient> pipeClient_;
+    std::uint64_t                    sessionId_ = 0;
+    LocalMirrorState                 mirror_;
+    CandidateWindow                  candidateWindow_;
+};
+
+} // namespace mokz::tsf

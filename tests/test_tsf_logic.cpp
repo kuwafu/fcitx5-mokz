@@ -1,0 +1,144 @@
+#include "test_framework.hpp"
+
+#include "mokz/tsf/candidate_layout.hpp"
+#include "mokz/tsf/key_translator.hpp"
+
+using namespace mokz::tsf;
+using namespace mokz::ipc;
+
+MOKZ_TEST(ImeToggleKeysJisAndUs) {
+    LocalMirrorState mirror;
+    mirror.imeOpen        = false;
+    mirror.hasComposition = false;
+
+    KeyEvent outKey;
+
+    // JIS 半角/全角キー (0xF3 / 0xF4 / VK_KANJI)
+    EXPECT_EQ(classifyKeyEvent(mirror, RawKeyInput{kVkDbeSbcsChar, false, false, false, false, 0}, outKey),
+              KeyDecision::ToggleImeOpenClose);
+    EXPECT_EQ(classifyKeyEvent(mirror, RawKeyInput{kVkDbeDbcsChar, false, false, false, false, 0}, outKey),
+              KeyDecision::ToggleImeOpenClose);
+    EXPECT_EQ(classifyKeyEvent(mirror, RawKeyInput{kVkKanji, false, false, false, false, 0}, outKey),
+              KeyDecision::ToggleImeOpenClose);
+
+    // US キーボード Alt + ` (VK_OEM_3)
+    EXPECT_EQ(classifyKeyEvent(mirror, RawKeyInput{kVkOem3, false, false, true, false, '`'}, outKey),
+              KeyDecision::ToggleImeOpenClose);
+
+    // Alt なしの ` はトグルではない（ASCII モードなら PassThrough）
+    EXPECT_EQ(classifyKeyEvent(mirror, RawKeyInput{kVkOem3, false, false, false, false, '`'}, outKey),
+              KeyDecision::PassThrough);
+}
+
+MOKZ_TEST(LocalMirrorCacheFastPathMinimizesIpc) {
+    KeyEvent outKey;
+
+    // 1. ASCII モード (imeOpen == false, hasComposition == false): 全通常キー即 PassThrough (IPC 0回)
+    {
+        LocalMirrorState off{false, false, ImeMode::Inputting, false};
+        EXPECT_EQ(classifyKeyEvent(off, RawKeyInput{'A', false, false, false, false, 'a'}, outKey),
+                  KeyDecision::PassThrough);
+        EXPECT_EQ(classifyKeyEvent(off, RawKeyInput{kVkSpace, false, false, false, false, ' '}, outKey),
+                  KeyDecision::PassThrough);
+        EXPECT_EQ(classifyKeyEvent(off, RawKeyInput{kVkReturn, false, false, false, false, 0}, outKey),
+                  KeyDecision::PassThrough);
+    }
+
+    // 2. 日本語モード ON・未変換中 (imeOpen == true, hasComposition == false):
+    //    - 非印字キー (Space/Enter/矢印/Esc/BS/F7)・ショートカット (Ctrl+C/Alt+Tab/Win+R) は IPC なし即通過
+    //    - 印字可能 ASCII ('a', 'A', '-', ',') は EatLocallyThenKey (OnTestKeyDown IPC 0回 -> OnKeyDown 1回)
+    {
+        LocalMirrorState idle{true, false, ImeMode::Inputting, false};
+        EXPECT_EQ(classifyKeyEvent(idle, RawKeyInput{kVkSpace, false, false, false, false, ' '}, outKey),
+                  KeyDecision::PassThrough);
+        EXPECT_EQ(classifyKeyEvent(idle, RawKeyInput{kVkReturn, false, false, false, false, 0}, outKey),
+                  KeyDecision::PassThrough);
+        EXPECT_EQ(classifyKeyEvent(idle, RawKeyInput{kVkLeft, false, false, false, false, 0}, outKey),
+                  KeyDecision::PassThrough);
+        EXPECT_EQ(classifyKeyEvent(idle, RawKeyInput{kVkEscape, false, false, false, false, 0}, outKey),
+                  KeyDecision::PassThrough);
+        EXPECT_EQ(classifyKeyEvent(idle, RawKeyInput{kVkF7, false, false, false, false, 0}, outKey),
+                  KeyDecision::PassThrough);
+        EXPECT_EQ(classifyKeyEvent(idle, RawKeyInput{'C', false, true, false, false, 0x03}, outKey),
+                  KeyDecision::PassThrough); // Ctrl+C
+        EXPECT_EQ(classifyKeyEvent(idle, RawKeyInput{kVkTab, false, false, true, false, 0}, outKey),
+                  KeyDecision::PassThrough); // Alt+Tab
+        EXPECT_EQ(classifyKeyEvent(idle, RawKeyInput{'R', false, false, false, true, 'r'}, outKey),
+                  KeyDecision::PassThrough); // Win+R
+        EXPECT_EQ(classifyKeyEvent(idle, RawKeyInput{kVkLShift, true, false, false, false, 0}, outKey),
+                  KeyDecision::PassThrough); // 修飾単独
+
+        EXPECT_EQ(classifyKeyEvent(idle, RawKeyInput{'K', false, false, false, false, 'k'}, outKey),
+                  KeyDecision::EatLocallyThenKey);
+        EXPECT_EQ(outKey, (KeyEvent{KeyCode::PrintableAscii, kModNone, 'k'}));
+
+        EXPECT_EQ(classifyKeyEvent(idle, RawKeyInput{'A', true, false, false, false, 'A'}, outKey),
+                  KeyDecision::EatLocallyThenKey);
+        EXPECT_EQ(outKey, (KeyEvent{KeyCode::PrintableAscii, kModShift, 'A'}));
+    }
+
+    // 3. 変換・入力中 (hasComposition == true): 対象キーはサーバー問い合わせ (QueryServerTestKey)
+    {
+        LocalMirrorState comp{true, true, ImeMode::ConvertStage2, true};
+
+        EXPECT_EQ(classifyKeyEvent(comp, RawKeyInput{kVkSpace, false, false, false, false, ' '}, outKey),
+                  KeyDecision::QueryServerTestKey);
+        EXPECT_EQ(outKey, (KeyEvent{KeyCode::Space, kModNone, 0}));
+
+        EXPECT_EQ(classifyKeyEvent(comp, RawKeyInput{kVkRight, true, false, false, false, 0}, outKey),
+                  KeyDecision::QueryServerTestKey);
+        EXPECT_EQ(outKey, (KeyEvent{KeyCode::Right, kModShift, 0}));
+
+        EXPECT_EQ(classifyKeyEvent(comp, RawKeyInput{kVkF7, false, false, false, false, 0}, outKey),
+                  KeyDecision::QueryServerTestKey);
+        EXPECT_EQ(outKey, (KeyEvent{KeyCode::F7, kModNone, 0}));
+
+        // 候補表示中の Ctrl+D（学習削除）は許可、Ctrl+C は依然として PassThrough
+        EXPECT_EQ(classifyKeyEvent(comp, RawKeyInput{'D', false, true, false, false, 0x04}, outKey),
+                  KeyDecision::QueryServerTestKey);
+        EXPECT_EQ(outKey, (KeyEvent{KeyCode::PrintableAscii, kModCtrl, 'd'}));
+
+        EXPECT_EQ(classifyKeyEvent(comp, RawKeyInput{'C', false, true, false, false, 0x03}, outKey),
+                  KeyDecision::PassThrough);
+
+        // テンキー 3 -> PrintableAscii '3'
+        EXPECT_EQ(classifyKeyEvent(comp, RawKeyInput{kVkNumpad1 + 2, false, false, false, false, '3'}, outKey),
+                  KeyDecision::QueryServerTestKey);
+        EXPECT_EQ(outKey, (KeyEvent{KeyCode::PrintableAscii, kModNone, '3'}));
+    }
+}
+
+MOKZ_TEST(CandidatePopupLayoutAndMonitorClamping) {
+    const ScreenRect work{0, 0, 1920, 1040};
+
+    // 1. 通常: キャレット直下へ配置
+    {
+        const auto pos = computeCandidatePopupPosition(ScreenRect{100, 200, 140, 224}, 240, 260, work, 4);
+        EXPECT_EQ(pos.x, 100);
+        EXPECT_EQ(pos.y, 228);
+    }
+
+    // 2. 下端はみ出し: キャレット上側へ反転
+    {
+        const auto pos = computeCandidatePopupPosition(ScreenRect{300, 900, 340, 924}, 240, 260, work, 4);
+        EXPECT_EQ(pos.x, 300);
+        EXPECT_EQ(pos.y, 900 - 260 - 4);
+    }
+
+    // 3. 右端はみ出し: 右端へクランプ
+    {
+        const auto pos = computeCandidatePopupPosition(ScreenRect{1800, 200, 1840, 224}, 240, 200, work, 4);
+        EXPECT_EQ(pos.x, 1920 - 240);
+        EXPECT_EQ(pos.y, 228);
+    }
+
+    // 4. 左サブモニタ（負座標）での境界クランプ
+    {
+        const ScreenRect leftMon{-1920, 0, 0, 1040};
+        const auto pos = computeCandidatePopupPosition(ScreenRect{-1950, 100, -1930, 124}, 240, 200, leftMon, 4);
+        EXPECT_EQ(pos.x, -1920);
+        EXPECT_EQ(pos.y, 128);
+    }
+}
+
+MOKZ_TEST_MAIN()
