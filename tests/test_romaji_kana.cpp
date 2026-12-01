@@ -1,0 +1,118 @@
+#include "test_framework.hpp"
+
+#include "mokz/input/kana_utils.hpp"
+#include "mokz/input/romaji_converter.hpp"
+#include "mokz/storage/history_manager.hpp"
+#include <atomic>
+#include <filesystem>
+#include <thread>
+#include <vector>
+
+MOKZ_TEST(RomajiBasicAndSokuon) {
+    mokz::RomajiConverter rc;
+    std::string out;
+    for (char c : std::string("konnnichiha")) {
+        auto r = rc.feed(c);
+        out += r.committedKana;
+    }
+    out += rc.flush();
+    EXPECT_EQ(out, std::string("こんにちは"));
+
+    rc.clear();
+    out.clear();
+    for (char c : std::string("kitte")) {
+        auto r = rc.feed(c);
+        out += r.committedKana;
+    }
+    out += rc.flush();
+    EXPECT_EQ(out, std::string("きって"));
+
+    // 末尾の単独 'n' を flush すると 'ん' になる
+    rc.clear();
+    out.clear();
+    for (char c : std::string("nihon")) {
+        auto r = rc.feed(c);
+        out += r.committedKana;
+    }
+    EXPECT_EQ(rc.pending(), std::string("n"));
+    out += rc.flush();
+    EXPECT_EQ(out, std::string("にほん"));
+}
+
+MOKZ_TEST(KanaUtilsTransformations) {
+    EXPECT_EQ(mokz::KanaUtils::countUtf8Chars("日本語テスト"), size_t{6});
+    EXPECT_EQ(mokz::KanaUtils::substrByUtf8Char("日本語テスト", 1, 3), std::string("本語テ"));
+
+    std::string s = "あいう";
+    mokz::KanaUtils::popBackUtf8(s);
+    EXPECT_EQ(s, std::string("あい"));
+
+    EXPECT_EQ(mokz::KanaUtils::applyFnConversion("にほんご", "nihongo", mokz::FnKey::F6), std::string("にほんご"));
+    EXPECT_EQ(mokz::KanaUtils::applyFnConversion("にほんご", "nihongo", mokz::FnKey::F7), std::string("ニホンゴ"));
+    EXPECT_EQ(mokz::KanaUtils::applyFnConversion("がぎぐ", "gagigu", mokz::FnKey::F8), std::string("ｶﾞｷﾞｸﾞ"));
+    EXPECT_EQ(mokz::KanaUtils::applyFnConversion("てすと", "abc", mokz::FnKey::F9), std::string("ａｂｃ"));
+    EXPECT_EQ(mokz::KanaUtils::applyFnConversion("てすと", "abc", mokz::FnKey::F10), std::string("abc"));
+    EXPECT_EQ(mokz::KanaUtils::kanaToRomaji("きって"), std::string("kitte"));
+}
+
+MOKZ_TEST(HistoryPersistenceAndMultithreadSafety) {
+    const auto tmpDir = std::filesystem::temp_directory_path() / "mokz_test_history_dir";
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+
+    {
+        mokz::HistoryManager hm;
+        hm.initFromDirectory(tmpDir);
+        hm.recordCommit("にほん", "日本");
+        hm.recordCommit("にほんご", "日本語");
+        hm.recordCommit("にほん", "日本");
+
+        auto exact = hm.getDecayExact("にほん");
+        EXPECT_FALSE(exact.empty());
+        EXPECT_EQ(exact[0], std::string("日本"));
+
+        auto pref = hm.getDecayPrefix("にほん");
+        EXPECT_FALSE(pref.empty());
+        EXPECT_EQ(pref[0], std::string("日本語"));
+        hm.save();
+    }
+
+    // 再ロード検証 + パージ検証
+    {
+        mokz::HistoryManager hm;
+        hm.initFromDirectory(tmpDir);
+        auto exact = hm.getDecayExact("にほん");
+        EXPECT_FALSE(exact.empty());
+        EXPECT_EQ(exact[0], std::string("日本"));
+
+        hm.purgeWord("日本");
+        EXPECT_TRUE(hm.getDecayExact("にほん").empty());
+    }
+
+    // 複数スレッドからの同時読み書き（データ競合・クラッシュ無しを確認）
+    {
+        mokz::HistoryManager hm;
+        hm.initFromDirectory(tmpDir);
+        std::vector<std::thread> threads;
+        for (int t = 0; t < 8; ++t) {
+            threads.emplace_back([&hm, t]() {
+                for (int i = 0; i < 30; ++i) {
+                    if (t % 2 == 0) {
+                        hm.recordCommit("てすと", "テスト" + std::to_string(i % 5));
+                    } else {
+                        auto v = hm.getDecayExact("てすと");
+                        auto s = hm.getCommitHistorySnapshot();
+                        (void)v;
+                        (void)s;
+                    }
+                }
+            });
+        }
+        for (auto& th : threads) th.join();
+        EXPECT_FALSE(hm.getDecayExact("てすと").empty());
+    }
+
+    std::filesystem::remove_all(tmpDir, ec);
+}
+
+MOKZ_TEST_MAIN()

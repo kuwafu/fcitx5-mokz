@@ -1,0 +1,50 @@
+set(MOKZ_CORE_SOURCES
+    src/engine_runtime.cpp
+    src/session/mokz_session.cpp
+)
+
+if(WIN32)
+    list(APPEND MOKZ_CORE_SOURCES src/platform/storage_paths_win32.cpp)
+else()
+    list(APPEND MOKZ_CORE_SOURCES src/platform/storage_paths_posix.cpp)
+endif()
+
+add_library(mokz_core STATIC ${MOKZ_CORE_SOURCES})
+
+target_include_directories(mokz_core PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+)
+
+target_link_libraries(mokz_core PUBLIC
+    hp_ime_static
+    marisa_static
+)
+
+if(WIN32)
+    target_link_libraries(mokz_core PUBLIC
+        shell32
+        ole32
+    )
+endif()
+
+if(MSVC)
+    target_compile_options(mokz_core PRIVATE
+        /utf-8
+        /W4
+        /permissive-
+        /EHsc
+        /Zc:__cplusplus
+    )
+    target_compile_definitions(mokz_core PUBLIC
+        NOMINMAX
+        WIN32_LEAN_AND_MEAN
+        _CRT_SECURE_NO_WARNINGS
+        _WIN32_WINNT=0x0A00
+    )
+else()
+    target_compile_options(mokz_core PRIVATE
+        -Wall
+        -Wextra
+        -Wpedantic
+    )
+endif()

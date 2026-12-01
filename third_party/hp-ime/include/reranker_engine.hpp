@@ -1,21 +1,24 @@
 #pragma once
 #include "reranker_format.hpp"
+#include "mapped_file.hpp"
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace hp_ime {
 
-class RerankerEngine {
-public:
+// スレッド毎（または呼び出し毎）にヒープ上で再利用するスクラッチパッド。
+// スタック上の巨大配列（p_cache: 96 KiB）および mutable なメンバ trie_arena_（約 418 KiB）を
+// ここへ集約することで、スタックオーバーフロー防止と RerankerEngine の完全な const / スレッド安全化を実現する。
+struct RerankerWorkspace {
     static constexpr size_t kEmbedDim     = 64;
     static constexpr size_t kHiddenDim    = 128;
-    static constexpr size_t kGateDim      = 384; // 3 * 128 (r, z, n gates)
-    static constexpr size_t kMaxTrieNodes = 384; // Top-5 候補の共通接頭辞Trie上限
+    static constexpr size_t kMaxTrieNodes = 384; // Top-N 候補の共通接頭辞Trie上限
 
-    // ゼロヒープ Trie ノード (各ノードが GRU 2層分の隠れ状態を保持)
     struct alignas(64) TrieNode {
         float    h0[kHiddenDim];
         float    h1[kHiddenDim];
@@ -25,6 +28,19 @@ public:
         uint8_t  depth;
         uint8_t  pad[55];
     };
+
+    alignas(64) TrieNode trie_arena[kMaxTrieNodes];
+    alignas(64) float    p_cache[kMaxTrieNodes][kEmbedDim];
+};
+
+class RerankerEngine {
+public:
+    static constexpr size_t kEmbedDim     = RerankerWorkspace::kEmbedDim;
+    static constexpr size_t kHiddenDim    = RerankerWorkspace::kHiddenDim;
+    static constexpr size_t kGateDim      = 384; // 3 * 128 (r, z, n gates)
+    static constexpr size_t kMaxTrieNodes = RerankerWorkspace::kMaxTrieNodes;
+
+    using TrieNode = RerankerWorkspace::TrieNode;
 
     using GruStepFn = void (*)(
         const int8_t* w_ih, const float* s_ih, const float* b_ih,
@@ -38,34 +54,59 @@ public:
     );
 
     RerankerEngine() = default;
-    ~RerankerEngine() { closeMmap(); }
+    ~RerankerEngine() = default;
 
-    bool init(const char* model_path);
+    RerankerEngine(const RerankerEngine&) = delete;
+    RerankerEngine& operator=(const RerankerEngine&) = delete;
 
+    bool init(const std::filesystem::path& model_path);
+    bool init(const char* model_path_utf8);
+    bool initFromMemory(const void* data, size_t size);
+
+    bool isInitialized() const noexcept { return hdr_ != nullptr && gru_step_fn_ != nullptr; }
     const char* activeBackendName() const noexcept { return backend_name_; }
 
-    // Top-5 候補を共通接頭辞 Trie で一括評価し、各候補の文脈対数尤度スコアを返す (完全ゼロヒープ)
+    // Top-N 候補を共通接頭辞 Trie で一括評価（完全 const・スレッド安全・巨大スタック不使用）
+    void scoreCandidatesTrie(
+        RerankerWorkspace& ws,
+        const std::vector<std::string>& candidates,
+        float* out_scores,
+        size_t& out_evaluated_nodes
+    ) const noexcept;
+
+    // 後方互換オーバーロード（ヒープ上に一時ワークスペースを確保して評価）
     void scoreCandidatesTrie(
         const std::vector<std::string>& candidates,
         float* out_scores,
         size_t& out_evaluated_nodes
-    ) noexcept;
+    ) const noexcept {
+        auto ws = std::make_unique<RerankerWorkspace>();
+        scoreCandidatesTrie(*ws, candidates, out_scores, out_evaluated_nodes);
+    }
 
-    // Stage 1 の累積コストと Stage 2 (GRU-LM) の対数尤度を統合して Top-5 をリランク
+    // Stage 1 の累積コストと Stage 2 (GRU-LM) の対数尤度を統合して Top-N をリランク
+    void rerankTopN(
+        RerankerWorkspace& ws,
+        std::vector<std::string>& candidates,
+        const int32_t* stage1_costs = nullptr,
+        float lm_weight = 140.0f
+    ) const noexcept;
+
     void rerankTopN(
         std::vector<std::string>& candidates,
         const int32_t* stage1_costs = nullptr,
         float lm_weight = 140.0f
-    ) noexcept;
+    ) const noexcept {
+        auto ws = std::make_unique<RerankerWorkspace>();
+        rerankTopN(*ws, candidates, stage1_costs, lm_weight);
+    }
 
 private:
     uint16_t lookupCharId(uint32_t cp) const noexcept;
     float scoreNextToken(const float* p_vec, uint16_t target_id) const noexcept;
-    void closeMmap() noexcept;
+    void resetPointers() noexcept;
 
-    int    fd_         = -1;
-    void*  mmap_base_  = nullptr;
-    size_t mmap_size_  = 0;
+    MappedFile mapped_file_;
 
     const RerankerHeader* hdr_      = nullptr;
     const CharMapEntry*   char_map_ = nullptr;
@@ -97,9 +138,6 @@ private:
     GruStepFn   gru_step_fn_   = nullptr;
     ProjScoreFn proj_score_fn_ = nullptr;
     const char* backend_name_  = "uninitialized";
-
-    // Zero-Heap Trie Arena
-    alignas(64) TrieNode trie_arena_[kMaxTrieNodes];
 };
 
 } // namespace hp_ime

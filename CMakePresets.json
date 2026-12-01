@@ -1,0 +1,97 @@
+{
+  "version": 3,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 20,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "linux-fcitx5-release",
+      "displayName": "Linux Fcitx5 Release",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/linux-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "MOKZ_BUILD_CORE": "ON",
+        "MOKZ_BUILD_FCITX5": "ON",
+        "MOKZ_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "linux-asan",
+      "displayName": "Linux Debug + ASan/UBSan",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/linux-asan",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "MOKZ_BUILD_CORE": "ON",
+        "MOKZ_BUILD_FCITX5": "ON",
+        "MOKZ_BUILD_TESTS": "ON",
+        "CMAKE_CXX_FLAGS": "-fsanitize=address,undefined -fno-omit-frame-pointer"
+      }
+    },
+    {
+      "name": "win-x64-release",
+      "displayName": "Windows MSVC x64 Release (Core + Server + TSF x64)",
+      "generator": "Visual Studio 17 2022",
+      "architecture": "x64",
+      "binaryDir": "${sourceDir}/build/win-x64",
+      "cacheVariables": {
+        "MOKZ_BUILD_CORE": "ON",
+        "MOKZ_BUILD_FCITX5": "OFF",
+        "MOKZ_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "win-x86-tsf-release",
+      "displayName": "Windows MSVC x86 Release (TSF x86 + IPC Only)",
+      "generator": "Visual Studio 17 2022",
+      "architecture": "Win32",
+      "binaryDir": "${sourceDir}/build/win-x86",
+      "cacheVariables": {
+        "MOKZ_BUILD_CORE": "OFF",
+        "MOKZ_BUILD_FCITX5": "OFF",
+        "MOKZ_BUILD_TESTS": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "linux-fcitx5-release",
+      "configurePreset": "linux-fcitx5-release"
+    },
+    {
+      "name": "linux-asan",
+      "configurePreset": "linux-asan"
+    },
+    {
+      "name": "win-x64-release",
+      "configurePreset": "win-x64-release",
+      "configuration": "Release"
+    },
+    {
+      "name": "win-x86-tsf-release",
+      "configurePreset": "win-x86-tsf-release",
+      "configuration": "Release"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "linux-fcitx5-release",
+      "configurePreset": "linux-fcitx5-release",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "linux-asan",
+      "configurePreset": "linux-asan",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "win-x64-release",
+      "configurePreset": "win-x64-release",
+      "configuration": "Release",
+      "output": { "outputOnFailure": true }
+    }
+  ]
+}

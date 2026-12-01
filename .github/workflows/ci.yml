@@ -120,6 +120,9 @@ jobs:
             exit 1
           fi
 
+          echo "=== ctest (mokz_core & hp-ime) ==="
+          ctest --test-dir build --output-on-failure
+
       - name: Release archive install.sh & ldd dependency check
         if: matrix.distro != 'ubuntu-22.04'
         run: |
@@ -167,3 +170,21 @@ jobs:
           ./packaging/deb/build-deb.sh --output "${WORK_DIR}/fcitx5-mokz_${RELEASE_VERSION}_amd64.deb"
           dpkg-deb --info "${WORK_DIR}/fcitx5-mokz_${RELEASE_VERSION}_amd64.deb"
           dpkg-deb --contents "${WORK_DIR}/fcitx5-mokz_${RELEASE_VERSION}_amd64.deb" | grep -F "./usr/lib/x86_64-linux-gnu/fcitx5/libmokz.so" >/dev/null
+
+  verify-windows-msvc:
+    name: Verify mokz-core on Windows (MSVC x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure and build (MSVC x64 Release)
+        shell: pwsh
+        run: |
+          cmake -B build-win64 -A x64 -DMOKZ_BUILD_CORE=ON -DMOKZ_BUILD_FCITX5=OFF -DMOKZ_BUILD_TESTS=ON
+          cmake --build build-win64 --config Release --parallel
+
+      - name: Run CTest (MSVC x64 Release)
+        shell: pwsh
+        run: |
+          ctest --test-dir build-win64 -C Release --output-on-failure -V

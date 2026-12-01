@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <cstddef>
 #include <string_view>
 #include <algorithm>
 
@@ -26,11 +27,15 @@ struct alignas(64) KenLM4Header {
 static_assert(sizeof(KenLM4Header) == 64, "KenLM4Header must be strictly 64 bytes");
 
 // 8-bit 量子化コードブック (Header直後の offset=64 に配置)
+// 7 * 256 * sizeof(float) == 7168 bytes (すでに 64 バイトの倍数であるためゼロ長配列パディングは不要)
 struct alignas(64) QuantCodebook {
     float prob_table[4][256]; // 各次数の対数確率 8-bit パレット (-q 8)
     float bo_table[3][256];   // 1..3-gram のバックオフ重み 8-bit パレット (-b 8)
-    char  padding[64 - ((7 * 256 * sizeof(float)) % 64 == 0 ? 64 : (7 * 256 * sizeof(float)) % 64)];
 };
+static_assert(sizeof(QuantCodebook) == 7 * 256 * sizeof(float),
+              "QuantCodebook must be strictly 7168 bytes (64-byte aligned)");
+static_assert(sizeof(QuantCodebook) % 64 == 0,
+              "QuantCodebook size must be a multiple of 64 bytes");
 
 #pragma pack(push, 1)
 struct UnigramEntry {

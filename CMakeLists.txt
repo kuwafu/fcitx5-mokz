@@ -1,50 +1,68 @@
-cmake_minimum_required(VERSION 3.16)
+cmake_minimum_required(VERSION 3.20)
 
 project(fcitx5-mokz VERSION 1.0.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
-find_package(Fcitx5Core REQUIRED)
-
-file(GLOB_RECURSE MARISA_SOURCES
-    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/marisa/lib/marisa/*.cc"
-)
-add_library(marisa_static STATIC ${MARISA_SOURCES})
-target_include_directories(marisa_static PUBLIC
-    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/marisa/include"
-    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/marisa/lib"
-)
-target_compile_options(marisa_static PRIVATE -O3 -march=x86-64-v2 -ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}=.)
-
-add_library(mokz SHARED
-    src/mokz.cpp
-    third_party/hp-ime/reranker_engine.cpp
-)
-
-target_include_directories(mokz PRIVATE
-    src
-    src/input
-    src/nlp
-    src/storage
-    src/ui
-    third_party/hp-ime/include
-)
-
-target_link_libraries(mokz PRIVATE
-    Fcitx5::Core
-    marisa_static
-)
-
-target_compile_options(mokz PRIVATE -O3 -march=x86-64-v2 -ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}=.)
-
-if(DEFINED FCITX5_INSTALL_ADDON_DIR)
-    set(ADDON_INSTALL_DIR ${FCITX5_INSTALL_ADDON_DIR})
-else()
-    set(ADDON_INSTALL_DIR lib/fcitx5)
+# プラットフォーム・アーキテクチャ自動判定に基づく既定オプション
+set(_MOKZ_IS_X86 OFF)
+if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 4)
+    set(_MOKZ_IS_X86 ON)
 endif()
 
-install(TARGETS mokz LIBRARY DESTINATION ${ADDON_INSTALL_DIR})
-install(FILES packaging/conf/addon/mokz.conf DESTINATION share/fcitx5/addon)
-install(FILES packaging/conf/inputmethod/mokz.conf DESTINATION share/fcitx5/inputmethod)
+set(_MOKZ_DEFAULT_CORE ON)
+if(_MOKZ_IS_X86)
+    # Windows x86 ビルドでは薄い TSF TIP DLL (+ IPC) のみ構築し、エンジンコアはビルドしない
+    set(_MOKZ_DEFAULT_CORE OFF)
+endif()
+
+set(_MOKZ_DEFAULT_FCITX5 OFF)
+if(UNIX AND NOT APPLE)
+    set(_MOKZ_DEFAULT_FCITX5 ON)
+endif()
+
+option(MOKZ_BUILD_CORE "Build platform-agnostic mokz_core library" ${_MOKZ_DEFAULT_CORE})
+option(MOKZ_BUILD_FCITX5 "Build Linux Fcitx5 addon frontend" ${_MOKZ_DEFAULT_FCITX5})
+option(MOKZ_BUILD_TESTS "Build unit and multithreaded tests" ON)
+
+# Linux 向け再現ビルド用パス正規化とベースライン最適化フラグ
+if(NOT MSVC)
+    add_compile_options("-ffile-prefix-map=${CMAKE_SOURCE_DIR}=.")
+    if(CMAKE_BUILD_TYPE STREQUAL "Release" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+        add_compile_options(-O3 -march=x86-64-v2)
+    endif()
+endif()
+
+if(MOKZ_BUILD_CORE)
+    file(GLOB_RECURSE MARISA_SOURCES
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/marisa/lib/marisa/*.cc"
+    )
+    add_library(marisa_static STATIC ${MARISA_SOURCES})
+    target_include_directories(marisa_static PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/marisa/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/marisa/lib"
+    )
+    if(MSVC)
+        # 外部ライブラリの MSVC 警告を局所抑制
+        target_compile_options(marisa_static PRIVATE /W0 /utf-8)
+        target_compile_definitions(marisa_static PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
+    endif()
+
+    add_subdirectory(third_party/hp-ime)
+    add_subdirectory(core)
+endif()
+
+if(MOKZ_BUILD_FCITX5)
+    if(NOT MOKZ_BUILD_CORE)
+        message(FATAL_ERROR "MOKZ_BUILD_FCITX5 requires MOKZ_BUILD_CORE=ON")
+    endif()
+    add_subdirectory(frontends/fcitx5)
+endif()
+
+if(MOKZ_BUILD_TESTS)
+    enable_testing()
+    add_subdirectory(tests)
+endif()
