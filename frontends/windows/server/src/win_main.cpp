@@ -1,0 +1,506 @@
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <knownfolders.h>
+#include <objbase.h>
+#include <shellapi.h>
+#include <shlobj.h>
+
+#include "mokz/engine_runtime.hpp"
+#include "mokz/ipc/pipe_names.hpp"
+#include "mokz/ipc/pipe_security.hpp"
+#include "mokz/ipc/pipe_server.hpp"
+#include "mokz/platform/storage_paths.hpp"
+#include "mokz/server/server_dispatcher.hpp"
+#include "mokz/server/session_manager.hpp"
+#include "mokz/server/structured_logger.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cwchar>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+namespace {
+
+constexpr wchar_t  kServerWindowClass[]  = L"MokzConversionServerWindowV1";
+constexpr UINT     kMsgAppShutdown       = WM_APP + 1;
+constexpr UINT_PTR kMaintenanceTimerId   = 1;
+constexpr UINT     kMaintenanceTickMs    = 1000;
+constexpr int      kReapIntervalTicks    = 30;
+
+struct ServerCliOptions {
+    std::filesystem::path dataDir;
+    std::filesystem::path userDataDir;
+    std::filesystem::path logDir;
+    std::wstring          pipeNameOverride;
+    std::uint32_t         idleTtlSec       = 1800;
+    std::uint32_t         historyFlushSec  = 5;
+    bool                  debugLog         = false;
+};
+
+std::uint32_t parseUint32Or(const wchar_t* s, std::uint32_t fallback) noexcept {
+    if (s == nullptr || *s == L'\0') return fallback;
+    wchar_t* end = nullptr;
+    const unsigned long v = std::wcstoul(s, &end, 10);
+    if (end == s || *end != L'\0') return fallback;
+    return static_cast<std::uint32_t>(v);
+}
+
+ServerCliOptions parseCommandLine() {
+    ServerCliOptions opt;
+    int argc = 0;
+    LPWSTR* argv = ::CommandLineToArgvW(::GetCommandLineW(), &argc);
+    if (argv == nullptr) return opt;
+
+    for (int i = 1; i < argc; ++i) {
+        const std::wstring_view arg(argv[i]);
+        if (arg == L"--data-dir" && i + 1 < argc) {
+            opt.dataDir = std::filesystem::path(argv[++i]);
+        } else if (arg == L"--user-data-dir" && i + 1 < argc) {
+            opt.userDataDir = std::filesystem::path(argv[++i]);
+        } else if (arg == L"--log-dir" && i + 1 < argc) {
+            opt.logDir = std::filesystem::path(argv[++i]);
+        } else if (arg == L"--pipe-name" && i + 1 < argc) {
+            opt.pipeNameOverride = argv[++i];
+        } else if (arg == L"--idle-ttl-sec" && i + 1 < argc) {
+            opt.idleTtlSec = parseUint32Or(argv[++i], opt.idleTtlSec);
+        } else if (arg == L"--history-flush-sec" && i + 1 < argc) {
+            opt.historyFlushSec = parseUint32Or(argv[++i], opt.historyFlushSec);
+        } else if (arg == L"--debug-log") {
+            opt.debugLog = true;
+        }
+    }
+
+    ::LocalFree(argv);
+    return opt;
+}
+
+std::filesystem::path executableDirectory() {
+    std::wstring buf(32768, L'\0');
+    const DWORD len = ::GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+    if (len == 0 || len >= buf.size()) return {};
+    buf.resize(len);
+    return std::filesystem::path(std::move(buf)).parent_path();
+}
+
+std::filesystem::path programDataDirectory() {
+    PWSTR raw = nullptr;
+    if (SUCCEEDED(::SHGetKnownFolderPath(FOLDERID_ProgramData, 0, nullptr, &raw)) && raw != nullptr) {
+        std::filesystem::path p(raw);
+        ::CoTaskMemFree(raw);
+        return p;
+    }
+    return {};
+}
+
+std::filesystem::path envVarPath(const wchar_t* name) {
+    const DWORD needed = ::GetEnvironmentVariableW(name, nullptr, 0);
+    if (needed == 0 || needed > 32768) return {};
+    std::wstring buf(needed, L'\0');
+    const DWORD written = ::GetEnvironmentVariableW(name, buf.data(), needed);
+    if (written == 0 || written >= needed) return {};
+    buf.resize(written);
+    return std::filesystem::path(std::move(buf));
+}
+
+bool directoryHasModels(const std::filesystem::path& dir) noexcept {
+    if (dir.empty()) return false;
+    std::error_code ec;
+    return std::filesystem::is_regular_file(dir / L"dict.bin", ec) &&
+           std::filesystem::is_regular_file(dir / L"kenlm.binary", ec) &&
+           std::filesystem::is_regular_file(dir / L"reranker.bin", ec);
+}
+
+std::filesystem::path discoverDataDirectory(const ServerCliOptions& opt,
+                                            const std::filesystem::path& userDataDir,
+                                            std::vector<std::filesystem::path>& outSearched) {
+    outSearched.clear();
+    auto addCandidate = [&](const std::filesystem::path& p) {
+        if (!p.empty()) outSearched.push_back(p);
+    };
+
+    if (!opt.dataDir.empty()) {
+        addCandidate(opt.dataDir);
+    }
+    if (auto envDir = envVarPath(L"MOKZ_DATA_DIR"); !envDir.empty()) {
+        addCandidate(envDir);
+    }
+    const auto exeDir = executableDirectory();
+    if (!exeDir.empty()) {
+        addCandidate(exeDir / L"data");
+        addCandidate(exeDir);
+    }
+    if (auto progData = programDataDirectory(); !progData.empty()) {
+        addCandidate(progData / L"Mokz" / L"data");
+        addCandidate(progData / L"Mokz");
+    }
+    if (!userDataDir.empty()) {
+        addCandidate(userDataDir / L"data");
+    }
+
+    for (const auto& candidate : outSearched) {
+        if (directoryHasModels(candidate)) {
+            return candidate;
+        }
+    }
+    return {};
+}
+
+class PipeHandlerAdapter final : public mokz::ipc::IPipeRequestHandler {
+public:
+    explicit PipeHandlerAdapter(mokz::server::ServerDispatcher& dispatcher)
+        : dispatcher_(dispatcher) {}
+
+    void onConnectionOpened(std::uint64_t connectionId,
+                            const mokz::ipc::VerifiedClientInfo&) override {
+        dispatcher_.onConnectionOpened(connectionId);
+    }
+
+    void onConnectionClosed(std::uint64_t connectionId) override {
+        dispatcher_.onConnectionClosed(connectionId);
+    }
+
+    std::vector<std::uint8_t> handleMessage(std::uint64_t connectionId,
+                                            const mokz::ipc::FrameHeader& header,
+                                            const std::vector<std::uint8_t>& payload,
+                                            bool& outRequestShutdown) override {
+        return dispatcher_.handleMessage(connectionId, header, payload, outRequestShutdown);
+    }
+
+private:
+    mokz::server::ServerDispatcher& dispatcher_;
+};
+
+struct ServerWindowContext {
+    mokz::server::StructuredLogger* logger          = nullptr;
+    mokz::server::SessionManager*   sessions        = nullptr;
+    mokz::server::ServerDispatcher* dispatcher      = nullptr;
+    mokz::ipc::PipeServer*          pipeServer      = nullptr;
+    HANDLE                          readyEvent      = nullptr;
+    std::chrono::milliseconds       historyDebounce{5000};
+    int                             tickCounter     = 0;
+    std::atomic<bool>               shutdownStarted{false};
+
+    void beginShutdown(const char* reason) noexcept {
+        if (shutdownStarted.exchange(true, std::memory_order_acq_rel)) {
+            return;
+        }
+        if (logger != nullptr) {
+            logger->log(mokz::server::LogLevel::Info, "server_shutdown_begin", {
+                {"reason", reason},
+            });
+        }
+        if (readyEvent != nullptr) {
+            ::ResetEvent(readyEvent);
+        }
+        if (dispatcher != nullptr) {
+            dispatcher->markShuttingDown();
+        }
+        if (pipeServer != nullptr) {
+            pipeServer->stop();
+        }
+        if (dispatcher != nullptr) {
+            dispatcher->flushHistoryNow();
+        }
+        if (sessions != nullptr) {
+            sessions->clearAll();
+        }
+    }
+};
+
+LRESULT CALLBACK serverWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    auto* ctx = reinterpret_cast<ServerWindowContext*>(::GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+
+    switch (msg) {
+    case WM_NCCREATE: {
+        const auto* cs = reinterpret_cast<const CREATESTRUCTW*>(lParam);
+        ::SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+        return TRUE;
+    }
+
+    case WM_TIMER: {
+        if (ctx != nullptr && wParam == kMaintenanceTimerId) {
+            if (ctx->dispatcher != nullptr) {
+                ctx->dispatcher->flushHistoryIfDue(ctx->historyDebounce);
+            }
+            ++ctx->tickCounter;
+            if (ctx->tickCounter >= kReapIntervalTicks) {
+                ctx->tickCounter = 0;
+                if (ctx->sessions != nullptr) {
+                    const std::size_t reaped = ctx->sessions->reapIdleSessions();
+                    if (reaped > 0 && ctx->logger != nullptr) {
+                        ctx->logger->log(mokz::server::LogLevel::Info, "idle_sessions_reaped", {
+                            {"count", std::to_string(reaped)},
+                        });
+                    }
+                }
+            }
+        }
+        return 0;
+    }
+
+    case WM_QUERYENDSESSION:
+        return TRUE;
+
+    case WM_ENDSESSION:
+        if (wParam == TRUE && ctx != nullptr) {
+            ctx->beginShutdown("wm_endsession");
+            ::PostQuitMessage(0);
+        }
+        return 0;
+
+    case kMsgAppShutdown:
+        if (ctx != nullptr) {
+            ctx->beginShutdown("ipc_shutdown_server");
+        }
+        ::DestroyWindow(hwnd);
+        return 0;
+
+    case WM_CLOSE:
+        if (ctx != nullptr) {
+            ctx->beginShutdown("wm_close");
+        }
+        ::DestroyWindow(hwnd);
+        return 0;
+
+    case WM_DESTROY:
+        ::KillTimer(hwnd, kMaintenanceTimerId);
+        ::PostQuitMessage(0);
+        return 0;
+
+    default:
+        return ::DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+}
+
+class UniqueKernelHandle {
+public:
+    UniqueKernelHandle() noexcept = default;
+    explicit UniqueKernelHandle(HANDLE h) noexcept : h_(h) {}
+    ~UniqueKernelHandle() noexcept { reset(); }
+
+    UniqueKernelHandle(const UniqueKernelHandle&) = delete;
+    UniqueKernelHandle& operator=(const UniqueKernelHandle&) = delete;
+
+    void reset(HANDLE h = nullptr) noexcept {
+        if (h_ != nullptr && h_ != INVALID_HANDLE_VALUE) {
+            ::CloseHandle(h_);
+        }
+        h_ = h;
+    }
+
+    HANDLE get() const noexcept { return h_; }
+    bool valid() const noexcept { return h_ != nullptr && h_ != INVALID_HANDLE_VALUE; }
+
+private:
+    HANDLE h_ = nullptr;
+};
+
+} // namespace
+
+int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
+    // ログオフ・シャットダウン時に早期に WM_ENDSESSION を受け取って安全に履歴フラッシュする
+    ::SetProcessShutdownParameters(0x280, 0);
+
+    const ServerCliOptions opt = parseCommandLine();
+
+    const std::filesystem::path userDataDir =
+        !opt.userDataDir.empty() ? opt.userDataDir : mokz::platform::defaultUserDataDir();
+    const std::filesystem::path logDir =
+        !opt.logDir.empty() ? opt.logDir : (userDataDir / L"logs");
+
+    mokz::server::StructuredLogger logger;
+    (void)logger.init(
+        logDir / L"mokz_server.log",
+        opt.debugLog ? mokz::server::LogLevel::Debug : mokz::server::LogLevel::Info);
+
+    mokz::ipc::ProcessIdentity identity;
+    std::uint32_t idErr = 0;
+    if (!mokz::ipc::queryCurrentProcessIdentity(identity, &idErr)) {
+        logger.log(mokz::server::LogLevel::Error, "identity_query_failed", {
+            {"win32_error", std::to_string(idErr)},
+        });
+        return 1;
+    }
+
+    // Named Mutex によるユーザーセッション単一インスタンス保証
+    mokz::ipc::PipeSecurityAttributes ownerSa;
+    std::uint32_t saErr = 0;
+    if (!ownerSa.initForOwnerOnly(identity, &saErr)) {
+        logger.log(mokz::server::LogLevel::Error, "owner_sddl_failed", {
+            {"win32_error", std::to_string(saErr)},
+        });
+        return 1;
+    }
+
+    std::wstring mutexName = identity.serverMutexNameW();
+    std::wstring readyName = identity.serverReadyEventNameW();
+    if (!opt.pipeNameOverride.empty()) {
+        // テスト用カスタムパイプ指定時は本番インスタンスと競合しない別名に分離する
+        const std::string tag = mokz::ipc::sha256Hex(mokz::ipc::wideToUtf8(opt.pipeNameOverride)).substr(0, 12);
+        const std::wstring tagW = mokz::ipc::utf8ToWide(tag);
+        mutexName += L"-" + tagW;
+        readyName += L"-" + tagW;
+    }
+
+    UniqueKernelHandle instanceMutex(::CreateMutexW(ownerSa.get(), TRUE, mutexName.c_str()));
+    if (!instanceMutex.valid()) {
+        logger.log(mokz::server::LogLevel::Error, "mutex_create_failed", {
+            {"win32_error", std::to_string(::GetLastError())},
+        });
+        return 1;
+    }
+    if (::GetLastError() == ERROR_ALREADY_EXISTS) {
+        logger.log(mokz::server::LogLevel::Info, "server_already_running", {
+            {"mutex", mokz::ipc::wideToUtf8(mutexName)},
+        });
+        return 0;
+    }
+
+    // 起動完了通知 Named Event（初期非シグナル、AC/LPAC に SYNCHRONIZE のみ許可）
+    mokz::ipc::PipeSecurityAttributes readySa;
+    if (!readySa.initForReadyEvent(identity, &saErr)) {
+        logger.log(mokz::server::LogLevel::Error, "ready_event_sddl_failed", {
+            {"win32_error", std::to_string(saErr)},
+        });
+        return 1;
+    }
+
+    UniqueKernelHandle readyEvent(::CreateEventW(readySa.get(), TRUE, FALSE, readyName.c_str()));
+    if (!readyEvent.valid()) {
+        logger.log(mokz::server::LogLevel::Error, "ready_event_create_failed", {
+            {"win32_error", std::to_string(::GetLastError())},
+        });
+        return 1;
+    }
+    ::ResetEvent(readyEvent.get());
+
+    // 辞書・モデル探索と EngineRuntime 初期化
+    std::vector<std::filesystem::path> searchedDirs;
+    const std::filesystem::path dataDir = discoverDataDirectory(opt, userDataDir, searchedDirs);
+
+    mokz::EngineRuntime runtime;
+    bool enginesLoaded = false;
+    if (!dataDir.empty()) {
+        enginesLoaded = runtime.init(dataDir, userDataDir);
+        logger.log(
+            enginesLoaded ? mokz::server::LogLevel::Info : mokz::server::LogLevel::Warn,
+            enginesLoaded ? "engines_loaded" : "engines_load_failed",
+            {
+                {"data_dir", mokz::ipc::wideToUtf8(dataDir.wstring())},
+                {"user_data_dir", mokz::ipc::wideToUtf8(userDataDir.wstring())},
+            });
+    } else {
+        runtime.initHistoryOnly(userDataDir);
+        std::string searchedJoined;
+        for (std::size_t i = 0; i < searchedDirs.size(); ++i) {
+            if (i > 0) searchedJoined += ";";
+            searchedJoined += mokz::ipc::wideToUtf8(searchedDirs[i].wstring());
+        }
+        logger.log(mokz::server::LogLevel::Warn, "engines_not_found_degraded_mode", {
+            {"searched", searchedJoined},
+            {"user_data_dir", mokz::ipc::wideToUtf8(userDataDir.wstring())},
+        });
+    }
+
+    mokz::server::SessionManagerConfig smCfg;
+    smCfg.idleTtl = std::chrono::seconds(opt.idleTtlSec);
+    mokz::server::SessionManager sessions(runtime, smCfg);
+
+    mokz::server::ServerDispatcher dispatcher(
+        runtime,
+        sessions,
+        &logger,
+        !userDataDir.empty(),
+        static_cast<std::uint32_t>(::GetCurrentProcessId()));
+
+    // WM_ENDSESSION を受け取るため、HWND_MESSAGE ではなく非表示トップレベルウィンドウを作成する
+    WNDCLASSEXW wc{};
+    wc.cbSize        = sizeof(wc);
+    wc.lpfnWndProc   = &serverWindowProc;
+    wc.hInstance     = hInstance;
+    wc.lpszClassName = kServerWindowClass;
+    if (::RegisterClassExW(&wc) == 0 && ::GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+        logger.log(mokz::server::LogLevel::Error, "window_class_register_failed", {
+            {"win32_error", std::to_string(::GetLastError())},
+        });
+        return 1;
+    }
+
+    ServerWindowContext winCtx;
+    winCtx.logger          = &logger;
+    winCtx.sessions        = &sessions;
+    winCtx.dispatcher      = &dispatcher;
+    winCtx.readyEvent      = readyEvent.get();
+    winCtx.historyDebounce = std::chrono::milliseconds(static_cast<std::uint64_t>(opt.historyFlushSec) * 1000u);
+
+    HWND hwnd = ::CreateWindowExW(
+        0,
+        kServerWindowClass,
+        L"Mokz Conversion Server",
+        WS_OVERLAPPED,
+        0, 0, 0, 0,
+        nullptr,
+        nullptr,
+        hInstance,
+        &winCtx);
+    if (hwnd == nullptr) {
+        logger.log(mokz::server::LogLevel::Error, "hidden_window_create_failed", {
+            {"win32_error", std::to_string(::GetLastError())},
+        });
+        return 1;
+    }
+
+    ::SetTimer(hwnd, kMaintenanceTimerId, kMaintenanceTickMs, nullptr);
+
+    mokz::ipc::PipeServerConfig pipeCfg;
+    pipeCfg.pipeNameOverride = opt.pipeNameOverride;
+    pipeCfg.onShutdownRequested = [hwnd]() {
+        ::PostMessageW(hwnd, kMsgAppShutdown, 0, 0);
+    };
+    pipeCfg.logCallback = [&logger](int level, std::string_view event, std::string_view detail) {
+        logger.logSimple(static_cast<mokz::server::LogLevel>(level), event, detail);
+    };
+
+    mokz::ipc::PipeServer pipeServer(std::move(pipeCfg));
+    winCtx.pipeServer = &pipeServer;
+    dispatcher.setActiveConnectionCounter([&pipeServer]() {
+        return pipeServer.activeConnections();
+    });
+
+    PipeHandlerAdapter adapter(dispatcher);
+    std::uint32_t startErr = 0;
+    if (!pipeServer.start(adapter, &startErr)) {
+        logger.log(mokz::server::LogLevel::Error, "pipe_server_start_failed", {
+            {"win32_error", std::to_string(startErr)},
+        });
+        ::DestroyWindow(hwnd);
+        return 1;
+    }
+
+    // 初回パイプ作成 (FILE_FLAG_FIRST_PIPE_INSTANCE) と受付開始が完了した時点で Ready Event を発火
+    ::SetEvent(readyEvent.get());
+    logger.log(mokz::server::LogLevel::Info, "server_ready", {
+        {"pipe", mokz::ipc::wideToUtf8(pipeServer.pipeName())},
+        {"session_id", std::to_string(identity.sessionId)},
+        {"engines_ready", enginesLoaded ? "true" : "false"},
+    });
+
+    MSG msg{};
+    while (::GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        ::TranslateMessage(&msg);
+        ::DispatchMessageW(&msg);
+    }
+
+    winCtx.beginShutdown("main_exit");
+    ::UnregisterClassW(kServerWindowClass, hInstance);
+    logger.log(mokz::server::LogLevel::Info, "server_exited");
+    return 0;
+}

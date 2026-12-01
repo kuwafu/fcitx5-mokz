@@ -142,4 +142,75 @@ MOKZ_TEST(SessionWithRealDictionaryIfAvailable) {
     std::filesystem::remove_all(tmpDir, ec);
 }
 
+MOKZ_TEST(WouldConsumeMatchesHandleKeyEventAndExternalWorkspace) {
+    const auto tmpDir = std::filesystem::temp_directory_path() / "mokz_test_would_consume";
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+
+    mokz::EngineRuntime runtime;
+    runtime.initHistoryOnly(tmpDir);
+    runtime.history().recordCommit("にほんご", "日本語");
+
+    const std::vector<mokz::KeyEvent> probeKeys = {
+        specialKey(mokz::KeyCode::Unknown),
+        asciiKey('a'),
+        asciiKey('A', mokz::KeyMod_Shift),
+        asciiKey('1'),
+        asciiKey('9'),
+        asciiKey('d', mokz::KeyMod_Ctrl),
+        asciiKey('a', mokz::KeyMod_Ctrl),
+        asciiKey('a', mokz::KeyMod_Alt),
+        specialKey(mokz::KeyCode::Space),
+        specialKey(mokz::KeyCode::Enter),
+        specialKey(mokz::KeyCode::Tab),
+        specialKey(mokz::KeyCode::Tab, mokz::KeyMod_Shift),
+        specialKey(mokz::KeyCode::Escape),
+        specialKey(mokz::KeyCode::BackSpace),
+        specialKey(mokz::KeyCode::BackSpace, mokz::KeyMod_Shift),
+        specialKey(mokz::KeyCode::Delete),
+        specialKey(mokz::KeyCode::Left),
+        specialKey(mokz::KeyCode::Right),
+        specialKey(mokz::KeyCode::Left, mokz::KeyMod_Shift),
+        specialKey(mokz::KeyCode::Right, mokz::KeyMod_Shift),
+        specialKey(mokz::KeyCode::Up),
+        specialKey(mokz::KeyCode::Down),
+        specialKey(mokz::KeyCode::PageUp),
+        specialKey(mokz::KeyCode::PageDown),
+        specialKey(mokz::KeyCode::F6),
+        specialKey(mokz::KeyCode::F7),
+    };
+
+    auto verifyState = [&](const std::vector<mokz::KeyEvent>& setup) {
+        mokz::EngineWorkspace sharedWs;
+        for (const auto& probe : probeKeys) {
+            mokz::MokzSession s(runtime, sharedWs);
+            for (const auto& ev : setup) (void)s.handleKeyEvent(ev);
+            const auto beforeSnap = s.snapshot(false);
+            const bool predicted  = s.wouldConsume(probe);
+            // wouldConsume は状態を一切変更しない
+            const auto afterCheck = s.snapshot(false);
+            EXPECT_EQ(beforeSnap.mode, afterCheck.mode);
+            EXPECT_EQ(beforeSnap.hasComposition, afterCheck.hasComposition);
+            EXPECT_EQ(joinPreedit(beforeSnap), joinPreedit(afterCheck));
+
+            const auto actual = s.handleKeyEvent(probe);
+            EXPECT_EQ(predicted, actual.consumed);
+        }
+    };
+
+    // 1. 空の INPUTTING
+    verifyState({});
+    // 2. 候補ありの INPUTTING ("にほんご")
+    verifyState({asciiKey('n'), asciiKey('i'), asciiKey('h'), asciiKey('o'),
+                 asciiKey('n'), asciiKey('g'), asciiKey('o')});
+    // 3. CONVERT_STAGE1 (Tab)
+    verifyState({asciiKey('n'), asciiKey('i'), asciiKey('h'), asciiKey('o'),
+                 asciiKey('n'), asciiKey('g'), asciiKey('o'), specialKey(mokz::KeyCode::Tab)});
+    // 4. CONVERT_STAGE2 (F7)
+    verifyState({asciiKey('t'), asciiKey('e'), asciiKey('s'), asciiKey('u'),
+                 asciiKey('t'), asciiKey('o'), specialKey(mokz::KeyCode::F7)});
+
+    std::filesystem::remove_all(tmpDir, ec);
+}
+
 MOKZ_TEST_MAIN()

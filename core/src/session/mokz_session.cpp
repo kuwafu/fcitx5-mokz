@@ -6,7 +6,14 @@
 namespace mokz {
 
 MokzSession::MokzSession(EngineRuntime& runtime)
-    : runtime_(runtime) {}
+    : runtime_(runtime),
+      ownedWorkspace_(std::make_unique<EngineWorkspace>()),
+      workspace_(*ownedWorkspace_) {}
+
+MokzSession::MokzSession(EngineRuntime& runtime, EngineWorkspace& externalWorkspace)
+    : runtime_(runtime),
+      ownedWorkspace_(),
+      workspace_(externalWorkspace) {}
 
 bool MokzSession::hasComposition() const noexcept {
     return !currentPreedit_.empty() || !romajiConverter_.pending().empty() || !currentSegments_.empty();
@@ -819,6 +826,101 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
     }
 
     return snapshot(false);
+}
+
+bool MokzSession::wouldConsume(const KeyEvent& ev) const noexcept {
+    // 注意: handleKeyEvent の分岐構造を 1 対 1 で写した純粋判定。分岐を変更した場合は必ず同期すること
+    // (tests/test_mokz_session.cpp の WouldConsumeMatchesHandleKeyEvent が全状態×全キーで整合を検証する)。
+    const bool hasShift = ev.hasShift();
+    const bool hasCtrl  = ev.hasCtrl();
+    const bool hasAlt   = ev.hasAlt();
+
+    const bool isSpace     = (ev.code == KeyCode::Space);
+    const bool isEnter     = (ev.code == KeyCode::Enter);
+    const bool isTab       = (ev.code == KeyCode::Tab);
+    const bool isEscape    = (ev.code == KeyCode::Escape);
+    const bool isBackSpace = (ev.code == KeyCode::BackSpace);
+    const bool isLeft      = (ev.code == KeyCode::Left);
+    const bool isRight     = (ev.code == KeyCode::Right);
+    const bool isUp        = (ev.code == KeyCode::Up);
+    const bool isDown      = (ev.code == KeyCode::Down);
+    const bool isPageUp    = (ev.code == KeyCode::PageUp);
+    const bool isPageDown  = (ev.code == KeyCode::PageDown);
+    const bool isFnKey     = (ev.toFnKey() != FnKey::None);
+    const bool isPrintable = (ev.code == KeyCode::PrintableAscii &&
+                              ev.ascii >= 0x20 && ev.ascii <= 0x7E);
+
+    const bool isShiftUppercaseLetter =
+        !hasCtrl && !hasAlt && isPrintable &&
+        ((ev.ascii >= 'A' && ev.ascii <= 'Z') ||
+         (hasShift && ev.ascii >= 'a' && ev.ascii <= 'z'));
+
+    int digitSelectIndex = -1;
+    if (!hasCtrl && !hasAlt && !hasShift && isPrintable &&
+        ev.ascii >= '1' && ev.ascii <= '9') {
+        digitSelectIndex = static_cast<int>(ev.ascii - '1');
+    }
+
+    const bool isPurgeKey =
+        (ev.code == KeyCode::Delete) ||
+        (hasShift && isBackSpace) ||
+        (hasCtrl && isPrintable && (ev.ascii == 'd' || ev.ascii == 'D'));
+
+    const bool hasText       = !currentPreedit_.empty() || !romajiConverter_.pending().empty();
+    const bool hasCandidates = !currentSegmentCandidates_.empty();
+    const int  candidateCount = static_cast<int>(currentSegmentCandidates_.size());
+
+    auto digitTargetValid = [&]() noexcept {
+        if (digitSelectIndex < 0 || !hasCandidates) return false;
+        const int pageOffset = (selectedIndex_ / CANDIDATE_PAGE_SIZE) * CANDIDATE_PAGE_SIZE;
+        return (pageOffset + digitSelectIndex) < candidateCount;
+    };
+
+    if (isFnKey && hasText) return true;
+
+    if (currentMode_ == ImeMode::INPUTTING) {
+        if (isPurgeKey && hasCandidates) return true;
+        if (isBackSpace && !hasCtrl && !hasAlt) return hasText;
+        if (isTab && hasText) return true;
+        if (isSpace && hasText) return true;
+        if (isEnter && hasText) return true;
+        if (isEscape) return hasText;
+        if (isShiftUppercaseLetter) return true;
+        if (!hasCtrl && !hasAlt && isPrintable) return true;
+        return false;
+    }
+
+    if (currentMode_ == ImeMode::CONVERT_STAGE1) {
+        if (isPurgeKey && hasCandidates) return true;
+        if (digitTargetValid()) return true;
+        if ((isPageDown || isPageUp) && hasCandidates) return true;
+        if (isBackSpace && !hasShift) return true;
+        if (isSpace) return true;
+        if ((isTab && !hasShift) || isDown) return true;
+        if ((isTab && hasShift) || isUp) return true;
+        if (isEnter || isRight) return true;
+        if (isEscape) return true;
+        if (isShiftUppercaseLetter) return true;
+        if (!hasCtrl && !hasAlt && isPrintable) return true;
+        return false;
+    }
+
+    if (currentMode_ == ImeMode::CONVERT_STAGE2) {
+        const bool hasSegments = !currentSegments_.empty();
+        if (isPurgeKey && hasCandidates) return true;
+        if (digitTargetValid()) return true;
+        if ((isPageDown || isPageUp) && hasCandidates) return true;
+        if (isBackSpace && !hasShift) return true;
+        if ((isLeft || isRight) && hasSegments) return true; // Shift 有無どちらも消費
+        if (isTab || isSpace || isDown) return true;
+        if (isUp) return true;
+        if (isEnter) return true;
+        if (isEscape) return true;
+        if (isShiftUppercaseLetter) return true;
+        if (!hasCtrl && !hasAlt && isPrintable) return true;
+    }
+
+    return false;
 }
 
 } // namespace mokz

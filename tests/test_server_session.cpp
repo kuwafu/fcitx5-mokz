@@ -1,0 +1,307 @@
+#include "test_framework.hpp"
+
+#include "mokz/engine_runtime.hpp"
+#include "mokz/ipc/binary_io.hpp"
+#include "mokz/ipc/messages.hpp"
+#include "mokz/ipc/protocol.hpp"
+#include "mokz/platform/storage_paths.hpp"
+#include "mokz/server/server_dispatcher.hpp"
+#include "mokz/server/session_manager.hpp"
+#include "mokz/server/structured_logger.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <set>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace mokz::ipc;
+using namespace mokz::server;
+
+namespace {
+
+template <class Req, class Resp>
+bool dispatchTyped(ServerDispatcher& disp,
+                   std::uint64_t connId,
+                   MsgType reqType,
+                   std::uint64_t reqId,
+                   const Req& req,
+                   Resp& outResp,
+                   bool* outShutdown = nullptr) {
+    BinaryWriter w(kMaxPayloadSize);
+    if (!encode(w, req) || !w.ok()) return false;
+
+    FrameHeader hdr;
+    hdr.msgType     = static_cast<std::uint16_t>(reqType);
+    hdr.flags       = kFlagNone;
+    hdr.payloadSize = static_cast<std::uint32_t>(w.size());
+    hdr.requestId   = reqId;
+
+    bool shutdown = false;
+    const auto respFrame = disp.handleMessage(connId, hdr, w.data(), shutdown);
+    if (outShutdown) *outShutdown = shutdown;
+    if (respFrame.size() < kFrameHeaderSize) return false;
+
+    FrameHeader rh;
+    if (decodeFrameHeader(respFrame.data(), respFrame.size(), rh) != HeaderError::None) return false;
+    if (!rh.isResponse() || rh.requestId != reqId) return false;
+    if (rh.type() != expectedResponseType(reqType)) return false;
+
+    return decodePayload(respFrame.data() + kFrameHeaderSize, rh.payloadSize, outResp);
+}
+
+std::string joinPreedit(const SessionSnapshot& s) {
+    std::string out;
+    for (const auto& seg : s.preedit) out += seg.text;
+    return out;
+}
+
+} // namespace
+
+MOKZ_TEST(DispatcherLifecycleIsolationLimitsAndShutdown) {
+    const auto tmpDir = std::filesystem::temp_directory_path() / "mokz_test_server_session_basic";
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+
+    {
+        StructuredLogger logger;
+        EXPECT_TRUE(logger.init(tmpDir / "logs" / "mokz_server.log", LogLevel::Debug, 1024));
+
+        mokz::EngineRuntime runtime;
+        runtime.initHistoryOnly(tmpDir / "user");
+
+        SessionManagerConfig cfg;
+        cfg.maxSessionsPerConnection = 64;
+        cfg.idleTtl                  = std::chrono::seconds(10);
+
+        SessionManager sessions(runtime, cfg);
+        ServerDispatcher disp(runtime, sessions, &logger, true, 12345);
+
+        disp.onConnectionOpened(1);
+        disp.onConnectionOpened(2);
+
+        // 1. PING / PONG
+        PongResponse pong;
+        EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::Ping, 1, PingRequest{0xABCD}, pong));
+        EXPECT_EQ(pong.token, 0xABCDu);
+        EXPECT_EQ(pong.serverPid, 12345u);
+        EXPECT_EQ(pong.serverFlags, static_cast<std::uint32_t>(kServerFlagHistoryPersistent));
+        EXPECT_EQ(pong.activeSessions, 0u);
+
+        // 2. CREATE_SESSION (64bit 非ゼロ乱数 ID)
+        SessionStateResponse resp;
+        CreateSessionRequest creq{111, ClientArch::X86, "test_client_x86"};
+        EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::CreateSession, 2, creq, resp));
+        EXPECT_EQ(resp.status, Status::Ok);
+        EXPECT_TRUE(resp.sessionId != 0);
+        const std::uint64_t sid1 = resp.sessionId;
+
+        // 3. 接続間セッション隔離（conn 2 は conn 1 の sid1 を操作できない）
+        EXPECT_TRUE(dispatchTyped(disp, 2, MsgType::KeyEvent, 3,
+                                  KeyEventRequest{sid1, KeyEvent{KeyCode::PrintableAscii, 0, 'a'}}, resp));
+        EXPECT_EQ(resp.status, Status::UnknownSession);
+
+        // 4. TEST_KEY_EVENT は状態を変更しない
+        EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::TestKeyEvent, 4,
+                                  KeyEventRequest{sid1, KeyEvent{KeyCode::PrintableAscii, 0, 'n'}}, resp));
+        EXPECT_EQ(resp.status, Status::Ok);
+        EXPECT_TRUE(resp.snapshot.consumed);
+        EXPECT_FALSE(resp.snapshot.hasComposition);
+
+        // 5. ローマ字入力 -> F7 カタカナ -> Enter 確定 -> 学習反映 -> SELECT_CANDIDATE
+        for (char c : std::string("tesuto")) {
+            EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, 5,
+                                      KeyEventRequest{sid1, KeyEvent{KeyCode::PrintableAscii, 0, static_cast<std::uint8_t>(c)}},
+                                      resp));
+            EXPECT_EQ(resp.status, Status::Ok);
+            EXPECT_TRUE(resp.snapshot.consumed);
+        }
+        EXPECT_EQ(joinPreedit(resp.snapshot), std::string("てすと"));
+
+        EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, 6,
+                                  KeyEventRequest{sid1, KeyEvent{KeyCode::F7, 0, 0}}, resp));
+        EXPECT_EQ(joinPreedit(resp.snapshot), std::string("テスト"));
+
+        EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, 7,
+                                  KeyEventRequest{sid1, KeyEvent{KeyCode::Enter, 0, 0}}, resp));
+        EXPECT_EQ(resp.snapshot.committedText, std::string("テスト"));
+        EXPECT_FALSE(resp.snapshot.hasComposition);
+
+        // 再入力すると学習済み候補 "テスト" が出て SELECT_CANDIDATE(0) で確定できる
+        for (char c : std::string("tesuto")) {
+            EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, 8,
+                                      KeyEventRequest{sid1, KeyEvent{KeyCode::PrintableAscii, 0, static_cast<std::uint8_t>(c)}},
+                                      resp));
+        }
+        EXPECT_TRUE(resp.snapshot.candidates.visible);
+        EXPECT_FALSE(resp.snapshot.candidates.items.empty());
+        EXPECT_EQ(resp.snapshot.candidates.items[0], std::string("テスト"));
+
+        EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::SelectCandidate, 9,
+                                  SelectCandidateRequest{sid1, 0}, resp));
+        EXPECT_EQ(resp.status, Status::Ok);
+        EXPECT_EQ(resp.snapshot.committedText, std::string("テスト"));
+
+        // 6. 接続あたり上限 64（既に 1 個作成済みなのであと 63 個成功、65 個目で SessionLimitExceeded）
+        std::set<std::uint64_t> ids = {sid1};
+        for (int i = 0; i < 63; ++i) {
+            EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::CreateSession, 100 + static_cast<std::uint64_t>(i), creq, resp));
+            EXPECT_EQ(resp.status, Status::Ok);
+            EXPECT_TRUE(ids.insert(resp.sessionId).second);
+        }
+        EXPECT_EQ(sessions.activeSessionCount(), 64u);
+
+        EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::CreateSession, 200, creq, resp));
+        EXPECT_EQ(resp.status, Status::SessionLimitExceeded);
+
+        // 7. パイプ切断時の即時セッション破棄
+        disp.onConnectionClosed(1);
+        EXPECT_EQ(sessions.activeSessionCount(), 0u);
+
+        // 8. アイドル TTL 回収
+        EXPECT_TRUE(dispatchTyped(disp, 2, MsgType::CreateSession, 201, creq, resp));
+        EXPECT_EQ(resp.status, Status::Ok);
+        EXPECT_EQ(sessions.activeSessionCount(), 1u);
+        const std::size_t reaped = sessions.reapIdleSessions(
+            SessionManager::Clock::now() + std::chrono::seconds(20));
+        EXPECT_EQ(reaped, static_cast<std::size_t>(1));
+        EXPECT_EQ(sessions.activeSessionCount(), 0u);
+
+        // 9. 不正ペイロード & 未知 msgType 耐性
+        {
+            FrameHeader badPayloadHdr;
+            badPayloadHdr.msgType     = static_cast<std::uint16_t>(MsgType::KeyEvent);
+            badPayloadHdr.payloadSize = 3;
+            badPayloadHdr.requestId   = 300;
+            bool shut = false;
+            const auto rf = disp.handleMessage(2, badPayloadHdr, {1, 2, 3}, shut);
+            EXPECT_FALSE(shut);
+            SessionStateResponse errResp;
+            EXPECT_TRUE(decodePayload(rf.data() + kFrameHeaderSize, rf.size() - kFrameHeaderSize, errResp));
+            EXPECT_EQ(errResp.status, Status::MalformedRequest);
+        }
+        {
+            FrameHeader unknownHdr;
+            unknownHdr.msgType     = 0x7777;
+            unknownHdr.payloadSize = 0;
+            unknownHdr.requestId   = 301;
+            bool shut = false;
+            const auto rf = disp.handleMessage(2, unknownHdr, {}, shut);
+            EXPECT_FALSE(shut);
+            SessionStateResponse errResp;
+            EXPECT_TRUE(decodePayload(rf.data() + kFrameHeaderSize, rf.size() - kFrameHeaderSize, errResp));
+            EXPECT_EQ(errResp.status, Status::UnsupportedMessage);
+        }
+
+        // 10. SHUTDOWN_SERVER -> outRequestShutdown == true & 以降は ServerShuttingDown
+        bool reqShutdown = false;
+        EXPECT_TRUE(dispatchTyped(disp, 2, MsgType::ShutdownServer, 400, ShutdownServerRequest{}, resp, &reqShutdown));
+        EXPECT_EQ(resp.status, Status::Ok);
+        EXPECT_TRUE(reqShutdown);
+
+        EXPECT_TRUE(dispatchTyped(disp, 2, MsgType::CreateSession, 401, creq, resp));
+        EXPECT_EQ(resp.status, Status::ServerShuttingDown);
+
+        // ログファイルが実際に書き出されていること
+        EXPECT_TRUE(std::filesystem::exists(tmpDir / "logs" / "mokz_server.log", ec));
+    }
+
+    std::filesystem::remove_all(tmpDir, ec);
+}
+
+MOKZ_TEST(MultithreadedParallelServerDispatch) {
+    const auto tmpDir = std::filesystem::temp_directory_path() / "mokz_test_server_mt";
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+
+    {
+        mokz::EngineRuntime runtime;
+        const auto dataDir = mokz::platform::defaultSystemDataDir();
+        const bool hasModels = std::filesystem::exists(dataDir / "dict.bin", ec) &&
+                               std::filesystem::exists(dataDir / "kenlm.binary", ec) &&
+                               std::filesystem::exists(dataDir / "reranker.bin", ec);
+        if (hasModels) {
+            EXPECT_TRUE(runtime.init(dataDir, tmpDir));
+        } else {
+            runtime.initHistoryOnly(tmpDir);
+        }
+
+        SessionManager   sessions(runtime);
+        ServerDispatcher disp(runtime, sessions, nullptr, true, 999);
+
+        constexpr int kThreads = 10;
+        constexpr int kRounds  = 20;
+        std::atomic<int> failures{0};
+
+        std::vector<std::thread> workers;
+        workers.reserve(kThreads);
+        for (int t = 0; t < kThreads; ++t) {
+            workers.emplace_back([&, t]() {
+                const std::uint64_t connId = static_cast<std::uint64_t>(t + 1);
+                disp.onConnectionOpened(connId);
+
+                SessionStateResponse resp;
+                CreateSessionRequest creq{static_cast<std::uint32_t>(1000 + t), ClientArch::X64, "mt_worker"};
+                if (!dispatchTyped(disp, connId, MsgType::CreateSession, 1, creq, resp) ||
+                    resp.status != Status::Ok || resp.sessionId == 0) {
+                    failures.fetch_add(1);
+                    disp.onConnectionClosed(connId);
+                    return;
+                }
+                const std::uint64_t sid = resp.sessionId;
+                std::uint64_t reqId = 2;
+
+                for (int r = 0; r < kRounds; ++r) {
+                    for (char c : std::string("kyouhaiitenki")) {
+                        if (!dispatchTyped(disp, connId, MsgType::KeyEvent, reqId++,
+                                           KeyEventRequest{sid, KeyEvent{KeyCode::PrintableAscii, 0, static_cast<std::uint8_t>(c)}},
+                                           resp) ||
+                            resp.status != Status::Ok) {
+                            failures.fetch_add(1);
+                        }
+                    }
+                    if (hasModels) {
+                        if (!dispatchTyped(disp, connId, MsgType::KeyEvent, reqId++,
+                                           KeyEventRequest{sid, KeyEvent{KeyCode::Space, 0, 0}}, resp) ||
+                            resp.status != Status::Ok || resp.snapshot.mode != ImeMode::ConvertStage2) {
+                            failures.fetch_add(1);
+                        }
+                        if (!dispatchTyped(disp, connId, MsgType::KeyEvent, reqId++,
+                                           KeyEventRequest{sid, KeyEvent{KeyCode::Right, kModShift, 0}}, resp) ||
+                            resp.status != Status::Ok) {
+                            failures.fetch_add(1);
+                        }
+                    } else {
+                        if (!dispatchTyped(disp, connId, MsgType::KeyEvent, reqId++,
+                                           KeyEventRequest{sid, KeyEvent{KeyCode::F7, 0, 0}}, resp) ||
+                            resp.status != Status::Ok) {
+                            failures.fetch_add(1);
+                        }
+                    }
+                    if (!dispatchTyped(disp, connId, MsgType::KeyEvent, reqId++,
+                                       KeyEventRequest{sid, KeyEvent{KeyCode::Enter, 0, 0}}, resp) ||
+                        resp.status != Status::Ok || resp.snapshot.committedText.empty()) {
+                        failures.fetch_add(1);
+                    }
+                }
+
+                disp.onConnectionClosed(connId);
+            });
+        }
+
+        for (auto& th : workers) th.join();
+
+        EXPECT_EQ(failures.load(), 0);
+        EXPECT_EQ(sessions.activeSessionCount(), 0u);
+        EXPECT_EQ(sessions.activeConnectionCount(), 0u);
+
+        disp.flushHistoryNow();
+    }
+    std::filesystem::remove_all(tmpDir, ec);
+}
+
+MOKZ_TEST_MAIN()

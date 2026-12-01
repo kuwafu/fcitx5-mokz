@@ -7,6 +7,12 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
+# Windows (MSVC): 全ターゲットで静的 CRT (/MT / /MTd) を統一し、
+# ホストアプリとの vcruntime 競合・LNK2038 不一致・AppContainer での外部 DLL ロード失敗を防ぐ
+if(MSVC AND NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
+
 # プラットフォーム・アーキテクチャ自動判定に基づく既定オプション
 set(_MOKZ_IS_X86 OFF)
 if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 4)
@@ -15,7 +21,7 @@ endif()
 
 set(_MOKZ_DEFAULT_CORE ON)
 if(_MOKZ_IS_X86)
-    # Windows x86 ビルドでは薄い TSF TIP DLL (+ IPC) のみ構築し、エンジンコアはビルドしない
+    # Windows x86 ビルドでは薄い TSF TIP DLL (+ IPC / CLI) のみ構築し、エンジンコアはビルドしない
     set(_MOKZ_DEFAULT_CORE OFF)
 endif()
 
@@ -24,9 +30,22 @@ if(UNIX AND NOT APPLE)
     set(_MOKZ_DEFAULT_FCITX5 ON)
 endif()
 
-option(MOKZ_BUILD_CORE "Build platform-agnostic mokz_core library" ${_MOKZ_DEFAULT_CORE})
-option(MOKZ_BUILD_FCITX5 "Build Linux Fcitx5 addon frontend" ${_MOKZ_DEFAULT_FCITX5})
-option(MOKZ_BUILD_TESTS "Build unit and multithreaded tests" ON)
+set(_MOKZ_DEFAULT_WIN_SERVER OFF)
+if(WIN32 AND NOT _MOKZ_IS_X86)
+    set(_MOKZ_DEFAULT_WIN_SERVER ON)
+endif()
+
+set(_MOKZ_DEFAULT_WIN_CLI OFF)
+if(WIN32)
+    set(_MOKZ_DEFAULT_WIN_CLI ON)
+endif()
+
+option(MOKZ_BUILD_CORE       "Build platform-agnostic mokz_core library"         ${_MOKZ_DEFAULT_CORE})
+option(MOKZ_BUILD_FCITX5     "Build Linux Fcitx5 addon frontend"                 ${_MOKZ_DEFAULT_FCITX5})
+option(MOKZ_BUILD_IPC        "Build mokz_ipc library (protocol + Win32 pipe)"    ON)
+option(MOKZ_BUILD_WIN_SERVER "Build Windows x64 mokz_server.exe"                 ${_MOKZ_DEFAULT_WIN_SERVER})
+option(MOKZ_BUILD_WIN_CLI    "Build Windows x64/x86 mokz_ipc_cli.exe"            ${_MOKZ_DEFAULT_WIN_CLI})
+option(MOKZ_BUILD_TESTS      "Build unit and multithreaded tests"                ON)
 
 # Linux 向け再現ビルド用パス正規化とベースライン最適化フラグ
 if(NOT MSVC)
@@ -60,6 +79,18 @@ if(MOKZ_BUILD_FCITX5)
         message(FATAL_ERROR "MOKZ_BUILD_FCITX5 requires MOKZ_BUILD_CORE=ON")
     endif()
     add_subdirectory(frontends/fcitx5)
+endif()
+
+if(MOKZ_BUILD_IPC)
+    add_subdirectory(frontends/windows/ipc)
+endif()
+
+if((MOKZ_BUILD_CORE AND MOKZ_BUILD_IPC) OR MOKZ_BUILD_WIN_SERVER)
+    add_subdirectory(frontends/windows/server)
+endif()
+
+if(MOKZ_BUILD_WIN_CLI)
+    add_subdirectory(frontends/windows/cli)
 endif()
 
 if(MOKZ_BUILD_TESTS)

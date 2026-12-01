@@ -6,6 +6,7 @@
 #include "mokz/nlp/engine_workspace.hpp"
 #include "mokz/nlp/viterbi.hpp"
 #include "mokz/session/session_types.hpp"
+#include <memory>
 #include <set>
 #include <string>
 #include <vector>
@@ -13,17 +14,31 @@
 namespace mokz {
 
 // Fcitx5 / Windows TSF 双方から共有される純粋 C++20 IME 状態機械。
-// 1 セッションにつき 1 つのヒープ確保済み EngineWorkspace を保持する。
+// 既定では 1 セッションにつき 1 つのヒープ確保済み EngineWorkspace を保持する。
+// Windows 変換サーバーでは、スレッド毎の EngineWorkspace を外部から注入して共有できる。
 class MokzSession {
 public:
     static constexpr int CANDIDATE_PAGE_SIZE = 9;
 
+    // 専用 EngineWorkspace を内部で確保する（Fcitx5 フロントエンド等）
     explicit MokzSession(EngineRuntime& runtime);
+
+    // 外部所有の EngineWorkspace を借用する（mokz_server のスレッド毎ワークスペース）。
+    // 呼び出し側は (1) workspace が本セッションより長く生存すること、
+    // (2) 同一 workspace を複数スレッドから同時に使用しないこと を保証しなければならない。
+    MokzSession(EngineRuntime& runtime, EngineWorkspace& externalWorkspace);
+
+    MokzSession(const MokzSession&) = delete;
+    MokzSession& operator=(const MokzSession&) = delete;
 
     SessionOutput handleKeyEvent(const KeyEvent& ev);
     SessionOutput selectCandidate(int index);
     SessionOutput commitOnDeactivate();
     SessionOutput reset();
+
+    // handleKeyEvent(ev) を呼んだ場合に consumed == true となるかを、状態を一切変更せずに判定する。
+    // TSF の ITfKeyEventSink::OnTestKeyDown（TEST_KEY_EVENT）用。handleKeyEvent の分岐と厳密に一致させること。
+    bool wouldConsume(const KeyEvent& ev) const noexcept;
 
     bool hasComposition() const noexcept;
     ImeMode mode() const noexcept { return currentMode_; }
@@ -44,8 +59,9 @@ private:
     std::string commitStage1Selection();
     std::string commitCurrentSelection();
 
-    EngineRuntime&  runtime_;
-    EngineWorkspace workspace_;
+    EngineRuntime&                   runtime_;
+    std::unique_ptr<EngineWorkspace> ownedWorkspace_; // workspace_ より先に宣言（初期化順序依存）
+    EngineWorkspace&                 workspace_;
     RomajiConverter romajiConverter_;
 
     bool segmentEdited_       = false;
