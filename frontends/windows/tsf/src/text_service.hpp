@@ -82,14 +82,22 @@ private:
     void uninitCompartmentSink() noexcept;
 
     bool readKeyboardOpenClose(bool& outOpen) const noexcept;
+    bool readConversionMode(LONG& outConvMode) const noexcept;
+    void readCompartmentState(bool& outHasOpen,
+                              bool& outOpen,
+                              bool& outHasConv,
+                              std::uint32_t& outConv) const noexcept;
     void writeKeyboardOpenClose(bool open) noexcept;
     void syncConversionModeCompartment(bool open) noexcept;
+    void syncStateFromCompartments(bool allowCommit) noexcept;
     bool isContextKeyboardDisabled(ITfContext* pic) const noexcept;
 
     RawKeyInput buildRawKeyInput(WPARAM wParam, LPARAM lParam) const noexcept;
 
     // IPC セッション管理・フェイルセーフ
     bool ensureRemoteSession() noexcept;
+    ipc::RpcResult<ipc::SessionStateResponse> sendTestKeyWithRecovery(const ipc::KeyEvent& ipcKey) noexcept;
+    ipc::RpcResult<ipc::SessionStateResponse> sendKeyWithRecovery(const ipc::KeyEvent& ipcKey) noexcept;
     void toggleImeOpenClose(ITfContext* pic);
     void commitOnFocusLoss(ITfContext* prevContext);
     void handleServerFailure(ITfContext* pic) noexcept;
@@ -123,10 +131,14 @@ private:
     DWORD                  activateFlags_ = 0;
     bool                   active_        = false;
 
-    DWORD                  threadMgrSinkCookie_   = TF_INVALID_COOKIE;
-    DWORD                  openCloseSinkCookie_   = TF_INVALID_COOKIE;
-    bool                   keyEventSinkAdvised_   = false;
+    DWORD                  threadMgrSinkCookie_      = TF_INVALID_COOKIE;
+    DWORD                  openCloseSinkCookie_      = TF_INVALID_COOKIE;
+    DWORD                  conversionModeSinkCookie_ = TF_INVALID_COOKIE;
+    bool                   keyEventSinkAdvised_      = false;
+    bool                   syncingCompartments_      = false;
+    bool                   endingComposition_        = false;
     ComPtr<ITfCompartment> openCloseCompartment_;
+    ComPtr<ITfCompartment> conversionModeCompartment_;
 
     TfGuidAtom atomInput_           = TF_INVALID_GUIDATOM;
     TfGuidAtom atomTargetConverted_ = TF_INVALID_GUIDATOM;

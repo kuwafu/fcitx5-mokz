@@ -56,12 +56,48 @@ void setCompartmentDword(ITfCompartmentMgr* mgr, TfClientId tid, REFGUID guid, L
     ComPtr<ITfCompartment> comp;
     if (FAILED(mgr->GetCompartment(guid, comp.put())) || !comp) return;
 
+    LONG current = 0;
+    if (getCompartmentDword(mgr, guid, current) && current == value) {
+        return;
+    }
+
     VARIANT var{};
     ::VariantInit(&var);
     var.vt   = VT_I4;
     var.lVal = value;
     (void)comp->SetValue(tid, &var);
     ::VariantClear(&var);
+}
+
+std::uint16_t resolveVirtualKeyFromLParam(WPARAM wParam, LPARAM lParam, HKL hkl) noexcept {
+    std::uint16_t vk = static_cast<std::uint16_t>(wParam & 0xFFFFu);
+    if (vk != kVkProcessKey) {
+        return vk;
+    }
+
+    const UINT scanCode   = static_cast<UINT>((lParam >> 16) & 0xFFu);
+    const bool isExtended = (lParam & 0x01000000L) != 0;
+    if (scanCode == 0) {
+        return vk;
+    }
+
+    UINT mapped = ::MapVirtualKeyExW(isExtended ? (0xE000u | scanCode) : scanCode, MAPVK_VSC_TO_VK_EX, hkl);
+    if (mapped == 0 && isExtended) {
+        mapped = ::MapVirtualKeyExW(scanCode, MAPVK_VSC_TO_VK_EX, hkl);
+    }
+    if (mapped == 0) {
+        mapped = ::MapVirtualKeyExW(scanCode, MAPVK_VSC_TO_VK, hkl);
+    }
+    if (mapped != 0 && mapped != kVkProcessKey) {
+        vk = static_cast<std::uint16_t>(mapped);
+    }
+    return vk;
+}
+
+bool isRecoverableDisconnect(ipc::RpcError err) noexcept {
+    return err == ipc::RpcError::Disconnected ||
+           err == ipc::RpcError::NotConnected ||
+           err == ipc::RpcError::PipeNotFound;
 }
 
 void setCaretToEndOfRange(ITfContext* pic, TfEditCookie ec, ITfRange* range) noexcept {
@@ -161,12 +197,22 @@ STDMETHODIMP CTextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD 
         (void)initCompartmentSink();
 
         // 初期 ON/OFF 状態をコンパートメントと同期する（未設定時は日本語入力 ON で開始）
+        bool hasOpen = false;
+        bool openVal = true;
+        bool hasConv = false;
+        std::uint32_t convVal = 0;
+        readCompartmentState(hasOpen, openVal, hasConv, convVal);
+
         bool open = true;
-        if (!readKeyboardOpenClose(open)) {
+        if (!hasOpen && !hasConv) {
             open = true;
             writeKeyboardOpenClose(open);
-        } else {
+        } else if (hasOpen) {
+            open = openVal;
             syncConversionModeCompartment(open);
+        } else {
+            open = (convVal & kConvModeNative) != 0u;
+            writeKeyboardOpenClose(open);
         }
         mirror_.imeOpen = open;
         mirror_.clearComposition();
@@ -179,11 +225,14 @@ STDMETHODIMP CTextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD 
 
         // IPC クライアントを遅延初期化（実パイプ接続は最初のキー入力まで行わない）
         ipc::PipeClientConfig cfg;
-        cfg.connectTimeoutMs       = 100;
-        cfg.rpcTimeoutMs           = 150;
+        cfg.connectTimeoutMs       = 150;
+        cfg.rpcTimeoutMs           = 400;
+        cfg.cbFailureThreshold     = 3;
+        cfg.cbBaseBackoffMs        = 500;
+        cfg.cbMaxBackoffMs         = 5000;
         cfg.enableAutoStart        = true;
         cfg.allowElevatedAutoStart = false; // 本番 TSF DLL は Medium IL 限定自動起動
-        cfg.autoStartReadyWaitMs   = 100;   // UI スレッドのブロック上限を厳守
+        cfg.autoStartReadyWaitMs   = 500;   // 初回自動起動の辞書ロード待ち
         pipeClient_ = std::make_unique<ipc::PipeClient>(std::move(cfg));
 
         candidateWindow_.setSelectCallback([this](std::uint32_t globalIdx) {
@@ -292,18 +341,35 @@ bool CTextService::initCompartmentSink() noexcept {
     if (FAILED(threadMgr_.queryInterface(IID_ITfCompartmentMgr, compMgr)) || !compMgr) {
         return false;
     }
-    if (FAILED(compMgr->GetCompartment(GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, openCloseCompartment_.put())) ||
-        !openCloseCompartment_) {
-        return false;
+
+    bool anyOk = false;
+    if (SUCCEEDED(compMgr->GetCompartment(GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, openCloseCompartment_.put())) &&
+        openCloseCompartment_) {
+        ComPtr<ITfSource> source;
+        if (SUCCEEDED(openCloseCompartment_.queryInterface(IID_ITfSource, source)) && source) {
+            if (SUCCEEDED(source->AdviseSink(
+                    IID_ITfCompartmentEventSink,
+                    static_cast<ITfCompartmentEventSink*>(this),
+                    &openCloseSinkCookie_))) {
+                anyOk = true;
+            }
+        }
     }
-    ComPtr<ITfSource> source;
-    if (FAILED(openCloseCompartment_.queryInterface(IID_ITfSource, source)) || !source) {
-        return false;
+
+    if (SUCCEEDED(compMgr->GetCompartment(guids::kCompartmentInputModeConversion, conversionModeCompartment_.put())) &&
+        conversionModeCompartment_) {
+        ComPtr<ITfSource> source;
+        if (SUCCEEDED(conversionModeCompartment_.queryInterface(IID_ITfSource, source)) && source) {
+            if (SUCCEEDED(source->AdviseSink(
+                    IID_ITfCompartmentEventSink,
+                    static_cast<ITfCompartmentEventSink*>(this),
+                    &conversionModeSinkCookie_))) {
+                anyOk = true;
+            }
+        }
     }
-    return SUCCEEDED(source->AdviseSink(
-        IID_ITfCompartmentEventSink,
-        static_cast<ITfCompartmentEventSink*>(this),
-        &openCloseSinkCookie_));
+
+    return anyOk;
 }
 
 void CTextService::uninitCompartmentSink() noexcept {
@@ -315,6 +381,15 @@ void CTextService::uninitCompartmentSink() noexcept {
     }
     openCloseSinkCookie_ = TF_INVALID_COOKIE;
     openCloseCompartment_.reset();
+
+    if (conversionModeSinkCookie_ != TF_INVALID_COOKIE && conversionModeCompartment_) {
+        ComPtr<ITfSource> source;
+        if (SUCCEEDED(conversionModeCompartment_.queryInterface(IID_ITfSource, source)) && source) {
+            (void)source->UnadviseSink(conversionModeSinkCookie_);
+        }
+    }
+    conversionModeSinkCookie_ = TF_INVALID_COOKIE;
+    conversionModeCompartment_.reset();
 }
 
 bool CTextService::readKeyboardOpenClose(bool& outOpen) const noexcept {
@@ -332,14 +407,37 @@ bool CTextService::readKeyboardOpenClose(bool& outOpen) const noexcept {
     return true;
 }
 
+bool CTextService::readConversionMode(LONG& outConvMode) const noexcept {
+    outConvMode = 0;
+    if (!threadMgr_) return false;
+    ComPtr<ITfCompartmentMgr> compMgr;
+    if (FAILED(threadMgr_.queryInterface(IID_ITfCompartmentMgr, compMgr)) || !compMgr) {
+        return false;
+    }
+    return getCompartmentDword(compMgr.get(), guids::kCompartmentInputModeConversion, outConvMode);
+}
+
+void CTextService::readCompartmentState(bool& outHasOpen,
+                                        bool& outOpen,
+                                        bool& outHasConv,
+                                        std::uint32_t& outConv) const noexcept {
+    outHasOpen = readKeyboardOpenClose(outOpen);
+    LONG convVal = 0;
+    outHasConv = readConversionMode(convVal);
+    outConv    = static_cast<std::uint32_t>(convVal);
+}
+
 void CTextService::writeKeyboardOpenClose(bool open) noexcept {
     if (!threadMgr_) return;
     ComPtr<ITfCompartmentMgr> compMgr;
     if (FAILED(threadMgr_.queryInterface(IID_ITfCompartmentMgr, compMgr)) || !compMgr) {
         return;
     }
+    const bool prevSyncing = syncingCompartments_;
+    syncingCompartments_   = true;
     setCompartmentDword(compMgr.get(), clientId_, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, open ? 1 : 0);
     syncConversionModeCompartment(open);
+    syncingCompartments_ = prevSyncing;
 }
 
 void CTextService::syncConversionModeCompartment(bool open) noexcept {
@@ -351,7 +449,32 @@ void CTextService::syncConversionModeCompartment(bool open) noexcept {
     const LONG convMode = open
                               ? (TF_CONVERSIONMODE_NATIVE | TF_CONVERSIONMODE_FULLSHAPE | TF_CONVERSIONMODE_ROMAN)
                               : TF_CONVERSIONMODE_ALPHANUMERIC;
+    const bool prevSyncing = syncingCompartments_;
+    syncingCompartments_   = true;
     setCompartmentDword(compMgr.get(), clientId_, guids::kCompartmentInputModeConversion, convMode);
+    syncingCompartments_ = prevSyncing;
+}
+
+void CTextService::syncStateFromCompartments(bool allowCommit) noexcept {
+    if (syncingCompartments_ || !threadMgr_) return;
+
+    bool          hasOpen = false;
+    bool          openVal = false;
+    bool          hasConv = false;
+    std::uint32_t convVal = 0;
+    readCompartmentState(hasOpen, openVal, hasConv, convVal);
+
+    const bool effectiveOpen = computeEffectiveImeOpen(
+        hasOpen, openVal, hasConv, convVal, mirror_.imeOpen);
+
+    if (effectiveOpen != mirror_.imeOpen) {
+        if (!effectiveOpen && allowCommit && mirror_.hasComposition && focusedContext_) {
+            try {
+                commitOnFocusLoss(focusedContext_.get());
+            } catch (...) {}
+        }
+        mirror_.imeOpen = effectiveOpen;
+    }
 }
 
 bool CTextService::isContextKeyboardDisabled(ITfContext* pic) const noexcept {
@@ -396,6 +519,7 @@ STDMETHODIMP CTextService::OnSetFocus(ITfDocumentMgr* pdimFocus, ITfDocumentMgr*
         focusedContext_.reset();
         if (pdimFocus != nullptr) {
             (void)pdimFocus->GetTop(focusedContext_.put());
+            syncStateFromCompartments(true);
         } else {
             candidateWindow_.hide();
         }
@@ -409,6 +533,7 @@ STDMETHODIMP CTextService::OnPushContext(ITfContext* pic) {
     try {
         if (pic != nullptr) {
             focusedContext_ = ComPtr<ITfContext>(pic, true);
+            syncStateFromCompartments(true);
         }
         return S_OK;
     } catch (...) {
@@ -434,6 +559,10 @@ STDMETHODIMP CTextService::OnPopContext(ITfContext* pic) {
 
 STDMETHODIMP CTextService::OnChange(REFGUID rguid) {
     try {
+        if (syncingCompartments_) {
+            return S_OK;
+        }
+
         if (::IsEqualGUID(rguid, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE)) {
             bool open = false;
             if (readKeyboardOpenClose(open)) {
@@ -442,6 +571,24 @@ STDMETHODIMP CTextService::OnChange(REFGUID rguid) {
                 }
                 mirror_.imeOpen = open;
                 syncConversionModeCompartment(open);
+            }
+        } else if (::IsEqualGUID(rguid, guids::kCompartmentInputModeConversion)) {
+            LONG conv = 0;
+            if (readConversionMode(conv)) {
+                const bool open = (static_cast<std::uint32_t>(conv) & kConvModeNative) != 0u;
+                if (!open && mirror_.hasComposition && focusedContext_) {
+                    commitOnFocusLoss(focusedContext_.get());
+                }
+                mirror_.imeOpen = open;
+                if (threadMgr_) {
+                    ComPtr<ITfCompartmentMgr> compMgr;
+                    if (SUCCEEDED(threadMgr_.queryInterface(IID_ITfCompartmentMgr, compMgr)) && compMgr) {
+                        const bool prevSyncing = syncingCompartments_;
+                        syncingCompartments_   = true;
+                        setCompartmentDword(compMgr.get(), clientId_, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, open ? 1 : 0);
+                        syncingCompartments_ = prevSyncing;
+                    }
+                }
             }
         }
         return S_OK;
@@ -456,6 +603,16 @@ STDMETHODIMP CTextService::OnChange(REFGUID rguid) {
 
 STDMETHODIMP CTextService::OnCompositionTerminated(TfEditCookie, ITfComposition* pComposition) {
     try {
+        if (endingComposition_) {
+            return S_OK;
+        }
+        if (pComposition != nullptr && composition_ && pComposition != composition_.get()) {
+            return S_OK;
+        }
+        if (pComposition != nullptr && !composition_ && !mirror_.hasComposition) {
+            return S_OK;
+        }
+
         if (composition_ && (pComposition == nullptr || composition_.get() == pComposition)) {
             composition_.reset();
         }
@@ -463,8 +620,12 @@ STDMETHODIMP CTextService::OnCompositionTerminated(TfEditCookie, ITfComposition*
         mirror_.clearComposition();
 
         // ホストアプリが外部から Composition を打ち切ったため、サーバー側状態も同期リセットする
-        if (pipeClient_ && sessionId_ != 0 && pipeClient_->isConnected()) {
-            (void)pipeClient_->commitAction(sessionId_, ipc::CommitActionKind::Cancel);
+        if (pipeClient_ && sessionId_ != 0) {
+            if (pipeClient_->isConnected()) {
+                (void)pipeClient_->commitAction(sessionId_, ipc::CommitActionKind::Cancel);
+            } else {
+                sessionId_ = 0;
+            }
         }
         return S_OK;
     } catch (...) {
@@ -521,6 +682,8 @@ STDMETHODIMP CTextService::OnSetFocus(BOOL fForeground) {
     try {
         if (!fForeground) {
             candidateWindow_.hide();
+        } else {
+            syncStateFromCompartments(true);
         }
         return S_OK;
     } catch (...) {
@@ -529,8 +692,9 @@ STDMETHODIMP CTextService::OnSetFocus(BOOL fForeground) {
 }
 
 RawKeyInput CTextService::buildRawKeyInput(WPARAM wParam, LPARAM lParam) const noexcept {
+    const HKL hkl = ::GetKeyboardLayout(0);
     RawKeyInput raw;
-    raw.vk = static_cast<std::uint16_t>(wParam & 0xFFFFu);
+    raw.vk = resolveVirtualKeyFromLParam(wParam, lParam, hkl);
 
     BYTE keyState[256] = {};
     if (::GetKeyboardState(keyState)) {
@@ -542,10 +706,14 @@ RawKeyInput CTextService::buildRawKeyInput(WPARAM wParam, LPARAM lParam) const n
         // ToUnicodeEx のフラグ 0x04 (Win10 1607+): キーボード内部状態（デッドキー等）を書き換えない
         const UINT scanCode = static_cast<UINT>((lParam >> 16) & 0xFFu);
         wchar_t wbuf[4]     = {};
-        const HKL hkl       = ::GetKeyboardLayout(0);
         const int rc        = ::ToUnicodeEx(raw.vk, scanCode, keyState, wbuf, 4, 0x04u, hkl);
         if (rc == 1) {
             raw.unicodeChar = static_cast<std::uint32_t>(wbuf[0]);
+        } else if (rc <= 0 && !raw.ctrlDown && !raw.altDown && !raw.winDown &&
+                   raw.vk >= 'A' && raw.vk <= 'Z') {
+            const bool capsOn = (keyState[VK_CAPITAL] & 0x01) != 0;
+            const bool upper  = (raw.shiftDown != capsOn);
+            raw.unicodeChar   = static_cast<std::uint32_t>(upper ? raw.vk : (raw.vk + ('a' - 'A')));
         }
     }
     return raw;
@@ -572,6 +740,46 @@ bool CTextService::ensureRemoteSession() noexcept {
         sessionId_ = 0;
         return false;
     }
+}
+
+ipc::RpcResult<ipc::SessionStateResponse> CTextService::sendTestKeyWithRecovery(
+    const ipc::KeyEvent& ipcKey) noexcept {
+    ipc::RpcResult<ipc::SessionStateResponse> res;
+    if (!ensureRemoteSession()) {
+        res.error = ipc::RpcError::NotConnected;
+        return res;
+    }
+
+    res = pipeClient_->testKeyEvent(sessionId_, ipcKey);
+    if (!mirror_.hasComposition &&
+        ((res.ok() && res.value.status == ipc::Status::UnknownSession) ||
+         isRecoverableDisconnect(res.error))) {
+        sessionId_ = 0;
+        if (ensureRemoteSession()) {
+            res = pipeClient_->testKeyEvent(sessionId_, ipcKey);
+        }
+    }
+    return res;
+}
+
+ipc::RpcResult<ipc::SessionStateResponse> CTextService::sendKeyWithRecovery(
+    const ipc::KeyEvent& ipcKey) noexcept {
+    ipc::RpcResult<ipc::SessionStateResponse> res;
+    if (!ensureRemoteSession()) {
+        res.error = ipc::RpcError::NotConnected;
+        return res;
+    }
+
+    res = pipeClient_->keyEvent(sessionId_, ipcKey);
+    if (!mirror_.hasComposition &&
+        ((res.ok() && res.value.status == ipc::Status::UnknownSession) ||
+         isRecoverableDisconnect(res.error))) {
+        sessionId_ = 0;
+        if (ensureRemoteSession()) {
+            res = pipeClient_->keyEvent(sessionId_, ipcKey);
+        }
+    }
+    return res;
 }
 
 void CTextService::toggleImeOpenClose(ITfContext* pic) {
@@ -602,6 +810,7 @@ void CTextService::commitOnFocusLoss(ITfContext* prevContext) {
     }
 
     // サーバー不在・切断時は既存テキストを残して安全に Composition を閉じる
+    sessionId_ = 0;
     mirror_.clearComposition();
     if (prevContext != nullptr && composition_) {
         scheduleFailSafeEndComposition(prevContext);
@@ -627,6 +836,10 @@ STDMETHODIMP CTextService::OnTestKeyDown(ITfContext* pic, WPARAM wParam, LPARAM 
             return S_OK;
         }
 
+        if (!mirror_.hasComposition) {
+            syncStateFromCompartments(false);
+        }
+
         const RawKeyInput raw = buildRawKeyInput(wParam, lParam);
         ipc::KeyEvent     ipcKey;
         const KeyDecision decision = classifyKeyEvent(mirror_, raw, ipcKey);
@@ -645,8 +858,6 @@ STDMETHODIMP CTextService::OnTestKeyDown(ITfContext* pic, WPARAM wParam, LPARAM 
             // サーキットブレーカー開放中は直接入力へ即パススルーしホストを止めない
             if (!pipeClient_ || pipeClient_->state() == ipc::ClientState::CircuitOpen) {
                 if (pipeClient_) {
-                    // 半開（プローブ可能）かどうかは OnKeyDown 側の接続試行に任せず、
-                    // CircuitOpen 中は安全に透過する。プローブは connect() で時間経過後に自動実行。
                     if (pipeClient_->connect() != ipc::RpcError::Ok) {
                         *pfEaten = FALSE;
                         return S_OK;
@@ -660,12 +871,7 @@ STDMETHODIMP CTextService::OnTestKeyDown(ITfContext* pic, WPARAM wParam, LPARAM 
             return S_OK;
 
         case KeyDecision::QueryServerTestKey: {
-            if (!ensureRemoteSession()) {
-                handleServerFailure(pic);
-                *pfEaten = FALSE;
-                return S_OK;
-            }
-            const auto res = pipeClient_->testKeyEvent(sessionId_, ipcKey);
+            const auto res = sendTestKeyWithRecovery(ipcKey);
             if (!res.ok() || res.value.status != ipc::Status::Ok) {
                 handleServerFailure(pic);
                 *pfEaten = FALSE;
@@ -694,6 +900,10 @@ STDMETHODIMP CTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
 
         focusedContext_ = ComPtr<ITfContext>(pic, true);
 
+        if (!mirror_.hasComposition) {
+            syncStateFromCompartments(false);
+        }
+
         const RawKeyInput raw = buildRawKeyInput(wParam, lParam);
         ipc::KeyEvent     ipcKey;
         const KeyDecision decision = classifyKeyEvent(mirror_, raw, ipcKey);
@@ -709,23 +919,7 @@ STDMETHODIMP CTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
             return S_OK;
         }
 
-        if (!ensureRemoteSession()) {
-            handleServerFailure(pic);
-            *pfEaten = FALSE;
-            return S_OK;
-        }
-
-        auto res = pipeClient_->keyEvent(sessionId_, ipcKey);
-
-        // アイドル TTL 回収やサーバー再起動による UnknownSession の場合、
-        // 未変換中であれば透過的にセッションを再作成して 1 回だけリトライする
-        if (res.ok() && res.value.status == ipc::Status::UnknownSession && !mirror_.hasComposition) {
-            sessionId_ = 0;
-            if (ensureRemoteSession()) {
-                res = pipeClient_->keyEvent(sessionId_, ipcKey);
-            }
-        }
-
+        const auto res = sendKeyWithRecovery(ipcKey);
         if (!res.ok() || res.value.status != ipc::Status::Ok) {
             handleServerFailure(pic);
             *pfEaten = FALSE;
@@ -941,8 +1135,10 @@ HRESULT CTextService::applySnapshotInEditSession(ITfContext* pic,
                 (void)compRange->SetText(ec, 0, committedW.c_str(), static_cast<LONG>(committedW.size()));
                 setCaretToEndOfRange(pic, ec, compRange.get());
             }
+            endingComposition_ = true;
             (void)composition_->EndComposition(ec);
             composition_.reset();
+            endingComposition_ = false;
         } else {
             ComPtr<ITfInsertAtSelection> insertAtSel;
             if (SUCCEEDED(pic->QueryInterface(IID_ITfInsertAtSelection, insertAtSel.putVoid())) && insertAtSel) {
@@ -1013,8 +1209,14 @@ HRESULT CTextService::applySnapshotInEditSession(ITfContext* pic,
             (void)compRange->SetText(ec, 0, L"", 0);
             setCaretToEndOfRange(pic, ec, compRange.get());
         }
+        endingComposition_ = true;
         (void)composition_->EndComposition(ec);
         composition_.reset();
+        endingComposition_ = false;
+    }
+
+    if (!snap.hasComposition && !mirror_.hasComposition) {
+        syncStateFromCompartments(false);
     }
 
     // ステップ D: 候補ウィンドウの更新・非表示
@@ -1045,8 +1247,10 @@ HRESULT CTextService::failSafeEndCompositionInEditSession(ITfContext* pic, TfEdi
         clearDisplayAttribute(pic, ec, compRange.get());
         setCaretToEndOfRange(pic, ec, compRange.get());
     }
+    endingComposition_ = true;
     (void)composition_->EndComposition(ec);
     composition_.reset();
+    endingComposition_ = false;
     return S_OK;
 }
 

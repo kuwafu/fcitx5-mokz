@@ -58,6 +58,9 @@ inline constexpr std::uint16_t kVkDbeKatakana      = 0xF1;
 inline constexpr std::uint16_t kVkDbeHiragana      = 0xF2;
 inline constexpr std::uint16_t kVkDbeSbcsChar      = 0xF3; // 半角/全角 (VK_OEM_AUTO)
 inline constexpr std::uint16_t kVkDbeDbcsChar      = 0xF4; // 半角/全角 (VK_OEM_ENLW)
+inline constexpr std::uint16_t kVkProcessKey       = 0xE5; // VK_PROCESSKEY
+
+inline constexpr std::uint32_t kConvModeNative     = 0x0001u; // TF_CONVERSIONMODE_NATIVE
 
 // DLL 側にキャッシュする最小ミラー状態（OnTestKeyDown の IPC 省略用）
 struct LocalMirrorState {
@@ -110,5 +113,12 @@ bool translateRawKeyToIpc(const LocalMirrorState& mirror,
 KeyDecision classifyKeyEvent(const LocalMirrorState& mirror,
                              const RawKeyInput& raw,
                              ipc::KeyEvent& outKey) noexcept;
+
+// TSF コンパートメント (OPENCLOSE / INPUTMODE_CONVERSION) から有効な日本語入力 ON/OFF 状態を算出する
+bool computeEffectiveImeOpen(bool hasOpen,
+                             bool openVal,
+                             bool hasConv,
+                             std::uint32_t convVal,
+                             bool fallbackOpen) noexcept;
 
 } // namespace mokz::tsf

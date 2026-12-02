@@ -180,4 +180,24 @@ KeyDecision classifyKeyEvent(const LocalMirrorState& mirror,
     return KeyDecision::QueryServerTestKey;
 }
 
+bool computeEffectiveImeOpen(bool hasOpen,
+                             bool openVal,
+                             bool hasConv,
+                             std::uint32_t convVal,
+                             bool fallbackOpen) noexcept {
+    if (hasOpen) {
+        if (!openVal) {
+            return false;
+        }
+        if (hasConv && (convVal & kConvModeNative) == 0u) {
+            return false;
+        }
+        return true;
+    }
+    if (hasConv) {
+        return (convVal & kConvModeNative) != 0u;
+    }
+    return fallbackOpen;
+}
+
 } // namespace mokz::tsf

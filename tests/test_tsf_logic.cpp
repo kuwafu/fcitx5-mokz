@@ -108,6 +108,24 @@ MOKZ_TEST(LocalMirrorCacheFastPathMinimizesIpc) {
     }
 }
 
+MOKZ_TEST(CompartmentSyncEffectiveImeOpen) {
+    // OPENCLOSE=1 & NATIVE -> true
+    EXPECT_TRUE(computeEffectiveImeOpen(true, true, true, 0x0019u, false));
+    // OPENCLOSE=1 & ALPHANUMERIC(0) -> false
+    EXPECT_FALSE(computeEffectiveImeOpen(true, true, true, 0x0000u, true));
+    // OPENCLOSE=1 & CONV未設定 -> true
+    EXPECT_TRUE(computeEffectiveImeOpen(true, true, false, 0x0000u, false));
+    // OPENCLOSE=0 & NATIVE -> false (クローズ状態優先)
+    EXPECT_FALSE(computeEffectiveImeOpen(true, false, true, 0x0019u, true));
+    // OPENCLOSE未設定 & CONV=NATIVE -> true
+    EXPECT_TRUE(computeEffectiveImeOpen(false, false, true, 0x0001u, false));
+    // OPENCLOSE未設定 & CONV=0 -> false
+    EXPECT_FALSE(computeEffectiveImeOpen(false, false, true, 0x0000u, true));
+    // 双方未設定 -> fallback を維持
+    EXPECT_TRUE(computeEffectiveImeOpen(false, false, false, 0u, true));
+    EXPECT_FALSE(computeEffectiveImeOpen(false, false, false, 0u, false));
+}
+
 MOKZ_TEST(CandidatePopupLayoutAndMonitorClamping) {
     const ScreenRect work{0, 0, 1920, 1040};
 

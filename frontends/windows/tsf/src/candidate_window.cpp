@@ -10,31 +10,130 @@ namespace {
 
 constexpr wchar_t kCandidateWndClass[] = L"MokzTsfCandidateWindowV1";
 
-constexpr COLORREF kColorBg          = RGB(250, 250, 252);
-constexpr COLORREF kColorBorder      = RGB(180, 184, 192);
-constexpr COLORREF kColorText        = RGB(24, 24, 28);
-constexpr COLORREF kColorIndexText   = RGB(110, 116, 128);
-constexpr COLORREF kColorSelBg       = RGB(0, 103, 192);
-constexpr COLORREF kColorSelText     = RGB(255, 255, 255);
-constexpr COLORREF kColorSelIndex    = RGB(210, 232, 255);
-constexpr COLORREF kColorHoverBg     = RGB(232, 240, 250);
-constexpr COLORREF kColorFooterBg    = RGB(241, 243, 247);
-constexpr COLORREF kColorFooterText  = RGB(96, 102, 114);
-constexpr COLORREF kColorDivider     = RGB(220, 223, 230);
+// Win10 / Win11 DWM 属性定数（MinGW / 旧 SDK でも静的リンク不要で動的解決できるようローカル定義）
+constexpr DWORD kDwmwaUseImmersiveDarkMode   = 20;
+constexpr DWORD kDwmwaWindowCornerPreference = 33;
+constexpr DWORD kDwmwaBorderColor            = 34;
+constexpr DWORD kDwmwcpRound                 = 2;
+
+using PfnDwmSetWindowAttribute = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
+using PfnGetDpiForMonitor      = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
+
+struct ThemePalette {
+    COLORREF bg;
+    COLORREF border;
+    COLORREF text;
+    COLORREF indexText;
+    COLORREF selBg;
+    COLORREF selAccent;
+    COLORREF selText;
+    COLORREF selIndexText;
+    COLORREF hoverBg;
+    COLORREF footerBg;
+    COLORREF footerText;
+    COLORREF divider;
+};
+
+constexpr ThemePalette kLightPalette{
+    RGB(252, 252, 253), // bg
+    RGB(216, 220, 228), // border
+    RGB(24, 24, 28),    // text
+    RGB(128, 134, 145), // indexText (muted gray)
+    RGB(232, 242, 252), // selBg (#E8F2FC)
+    RGB(0, 103, 192),   // selAccent (#0067C0)
+    RGB(18, 22, 28),    // selText
+    RGB(92, 106, 124),  // selIndexText
+    RGB(241, 243, 247), // hoverBg
+    RGB(246, 247, 250), // footerBg
+    RGB(110, 116, 128), // footerText
+    RGB(232, 235, 241), // divider
+};
+
+constexpr ThemePalette kDarkPalette{
+    RGB(34, 34, 36),    // bg
+    RGB(66, 66, 72),    // border
+    RGB(243, 243, 245), // text
+    RGB(148, 152, 162), // indexText (muted gray)
+    RGB(53, 53, 53),    // selBg (#353535)
+    RGB(96, 205, 255),  // selAccent (#60CDFF)
+    RGB(255, 255, 255), // selText
+    RGB(172, 178, 188), // selIndexText
+    RGB(45, 45, 48),    // hoverBg
+    RGB(30, 30, 32),    // footerBg
+    RGB(148, 152, 162), // footerText
+    RGB(52, 52, 56),    // divider
+};
+
+bool querySystemDarkTheme() noexcept {
+    DWORD value     = 1;
+    DWORD valueSize = sizeof(value);
+    const LSTATUS st = ::RegGetValueW(
+        HKEY_CURRENT_USER,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+        L"AppsUseLightTheme",
+        RRF_RT_REG_DWORD,
+        nullptr,
+        &value,
+        &valueSize);
+    if (st == ERROR_SUCCESS) {
+        return value == 0;
+    }
+    return false;
+}
 
 int scaleByDpi(int px96, int dpi) noexcept {
     return (px96 * dpi + 48) / 96;
 }
 
 int queryDpiYForRect(const RECT& rc) noexcept {
+    HMONITOR hMon = ::MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST);
+    if (hMon != nullptr) {
+        HMODULE hShcore = ::GetModuleHandleW(L"shcore.dll");
+        bool loadedHere = false;
+        if (hShcore == nullptr) {
+            hShcore = ::LoadLibraryExW(L"shcore.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+            loadedHere = (hShcore != nullptr);
+        }
+        if (hShcore != nullptr) {
+            const auto pGetDpiForMonitor = reinterpret_cast<PfnGetDpiForMonitor>(
+                ::GetProcAddress(hShcore, "GetDpiForMonitor"));
+            UINT dpiX = 0;
+            UINT dpiY = 0;
+            const bool ok = (pGetDpiForMonitor != nullptr &&
+                             SUCCEEDED(pGetDpiForMonitor(hMon, 0 /* MDT_EFFECTIVE_DPI */, &dpiX, &dpiY)) &&
+                             dpiY > 0);
+            if (loadedHere) {
+                ::FreeLibrary(hShcore);
+            }
+            if (ok) {
+                return static_cast<int>(dpiY);
+            }
+        }
+    }
+
     HDC hdc = ::GetDC(nullptr);
     int dpiY = 96;
     if (hdc != nullptr) {
         dpiY = ::GetDeviceCaps(hdc, LOGPIXELSY);
         ::ReleaseDC(nullptr, hdc);
     }
-    (void)rc;
     return dpiY > 0 ? dpiY : 96;
+}
+
+void drawRoundedFilledRect(HDC hdc,
+                           const RECT& rc,
+                           int cornerDiameter,
+                           COLORREF fillColor) noexcept {
+    if (rc.right <= rc.left || rc.bottom <= rc.top) return;
+    HBRUSH brush = ::CreateSolidBrush(fillColor);
+    HPEN   pen   = ::CreatePen(PS_SOLID, 1, fillColor);
+    HGDIOBJ oldBrush = brush ? ::SelectObject(hdc, brush) : nullptr;
+    HGDIOBJ oldPen   = pen ? ::SelectObject(hdc, pen) : nullptr;
+    ::RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, cornerDiameter, cornerDiameter);
+    if (oldPen != nullptr) ::SelectObject(hdc, oldPen);
+    if (oldBrush != nullptr) ::SelectObject(hdc, oldBrush);
+    if (pen != nullptr) ::DeleteObject(pen);
+    if (brush != nullptr) ::DeleteObject(brush);
 }
 
 } // namespace
@@ -72,7 +171,8 @@ bool CandidateWindow::ensureCreated(HWND ownerHint) noexcept {
     if (hwnd_ != nullptr && ::IsWindow(hwnd_)) {
         return true;
     }
-    hwnd_ = nullptr;
+    hwnd_           = nullptr;
+    dwmInitialized_ = false;
     if (!registerWindowClass()) {
         return false;
     }
@@ -92,44 +192,90 @@ bool CandidateWindow::ensureCreated(HWND ownerHint) noexcept {
     return hwnd_ != nullptr;
 }
 
+void CandidateWindow::applyThemeAndDwmAttributes() noexcept {
+    darkTheme_ = querySystemDarkTheme();
+    if (hwnd_ == nullptr) return;
+    if (dwmInitialized_ && lastDwmDark_ == darkTheme_) return;
+
+    HMODULE hDwm = ::GetModuleHandleW(L"dwmapi.dll");
+    bool loadedHere = false;
+    if (hDwm == nullptr) {
+        hDwm = ::LoadLibraryExW(L"dwmapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        loadedHere = (hDwm != nullptr);
+    }
+    if (hDwm != nullptr) {
+        const auto pDwmSetWindowAttribute = reinterpret_cast<PfnDwmSetWindowAttribute>(
+            ::GetProcAddress(hDwm, "DwmSetWindowAttribute"));
+        if (pDwmSetWindowAttribute != nullptr) {
+            const DWORD cornerPref = kDwmwcpRound;
+            (void)pDwmSetWindowAttribute(
+                hwnd_, kDwmwaWindowCornerPreference, &cornerPref, sizeof(cornerPref));
+
+            const BOOL darkVal = darkTheme_ ? TRUE : FALSE;
+            (void)pDwmSetWindowAttribute(
+                hwnd_, kDwmwaUseImmersiveDarkMode, &darkVal, sizeof(darkVal));
+
+            const COLORREF borderColor = darkTheme_ ? kDarkPalette.border : kLightPalette.border;
+            (void)pDwmSetWindowAttribute(
+                hwnd_, kDwmwaBorderColor, &borderColor, sizeof(borderColor));
+        }
+        if (loadedHere) {
+            ::FreeLibrary(hDwm);
+        }
+    }
+
+    dwmInitialized_ = true;
+    lastDwmDark_    = darkTheme_;
+}
+
 void CandidateWindow::ensureFont(int dpiY) noexcept {
-    if (font_ != nullptr && smallFont_ != nullptr && fontDpiY_ == dpiY) {
+    if (font_ != nullptr && indexFont_ != nullptr && fontDpiY_ == dpiY) {
         return;
     }
     if (font_ != nullptr) {
         ::DeleteObject(font_);
         font_ = nullptr;
     }
-    if (smallFont_ != nullptr) {
-        ::DeleteObject(smallFont_);
-        smallFont_ = nullptr;
+    if (indexFont_ != nullptr) {
+        ::DeleteObject(indexFont_);
+        indexFont_ = nullptr;
     }
 
     fontDpiY_ = dpiY;
 
+    // 候補テキスト: Yu Gothic UI (14px @ 96 DPI)
     LOGFONTW lf{};
-    lf.lfHeight         = -::MulDiv(10, dpiY, 72); // 10pt
-    lf.lfWeight         = FW_NORMAL;
-    lf.lfCharSet        = DEFAULT_CHARSET;
-    lf.lfQuality        = CLEARTYPE_QUALITY;
+    lf.lfHeight  = -scaleByDpi(14, dpiY);
+    lf.lfWeight  = FW_NORMAL;
+    lf.lfCharSet = DEFAULT_CHARSET;
+    lf.lfQuality = CLEARTYPE_QUALITY;
     ::lstrcpynW(lf.lfFaceName, L"Yu Gothic UI", LF_FACESIZE);
     font_ = ::CreateFontIndirectW(&lf);
 
-    LOGFONTW sf = lf;
-    sf.lfHeight = -::MulDiv(8, dpiY, 72); // 8pt
-    smallFont_  = ::CreateFontIndirectW(&sf);
+    // 番号ラベル・フッター: Segoe UI (11px @ 96 DPI)
+    LOGFONTW sf{};
+    sf.lfHeight  = -scaleByDpi(11, dpiY);
+    sf.lfWeight  = FW_NORMAL;
+    sf.lfCharSet = DEFAULT_CHARSET;
+    sf.lfQuality = CLEARTYPE_QUALITY;
+    ::lstrcpynW(sf.lfFaceName, L"Segoe UI", LF_FACESIZE);
+    indexFont_ = ::CreateFontIndirectW(&sf);
 }
 
 void CandidateWindow::computeLayoutAndPosition(const RECT& targetRect, int dpiY) noexcept {
-    padding_      = scaleByDpi(6, dpiY);
-    rowHeight_    = scaleByDpi(26, dpiY);
-    footerHeight_ = scaleByDpi(20, dpiY);
+    padding_      = scaleByDpi(4, dpiY);
+    rowHeight_    = scaleByDpi(25, dpiY);
+    footerHeight_ = scaleByDpi(18, dpiY);
 
-    const int minWidth = scaleByDpi(180, dpiY);
-    const int maxWidth = scaleByDpi(460, dpiY);
-    const int idxColW  = scaleByDpi(26, dpiY);
+    const int minWidth      = scaleByDpi(130, dpiY);
+    const int maxWidth      = scaleByDpi(420, dpiY);
+    const int rowMarginX    = scaleByDpi(4, dpiY);
+    const int accentAndGap  = scaleByDpi(8, dpiY);
+    const int idxColW       = scaleByDpi(18, dpiY);
+    const int rightPad      = scaleByDpi(12, dpiY);
 
-    int maxTextWidth = scaleByDpi(100, dpiY);
+    int maxTextWidth = 0;
+    int footerWidth  = 0;
     HDC hdc = ::GetDC(hwnd_);
     if (hdc != nullptr) {
         HGDIOBJ oldFont = font_ ? ::SelectObject(hdc, font_) : nullptr;
@@ -142,13 +288,23 @@ void CandidateWindow::computeLayoutAndPosition(const RECT& targetRect, int dpiY)
                 }
             }
         }
+        if (indexFont_ != nullptr) {
+            ::SelectObject(hdc, indexFont_);
+            const std::wstring footerText =
+                L"Mokz  " + std::to_wstring(pageNumber_) + L"/" + std::to_wstring(totalPages_);
+            SIZE fsz{};
+            if (::GetTextExtentPoint32W(hdc, footerText.c_str(), static_cast<int>(footerText.size()), &fsz)) {
+                footerWidth = fsz.cx;
+            }
+        }
         if (oldFont != nullptr) ::SelectObject(hdc, oldFont);
         ::ReleaseDC(hwnd_, hdc);
     }
 
-    popupWidth_ = std::clamp(padding_ * 2 + idxColW + maxTextWidth + scaleByDpi(16, dpiY),
-                             minWidth, maxWidth);
-    popupHeight_ = padding_ * 2 + static_cast<int>(pageItems_.size()) * rowHeight_ + footerHeight_;
+    const int itemsReqW  = rowMarginX * 2 + accentAndGap + idxColW + maxTextWidth + rightPad;
+    const int footerReqW = padding_ * 2 + footerWidth + scaleByDpi(12, dpiY);
+    popupWidth_          = std::clamp((std::max)(itemsReqW, footerReqW), minWidth, maxWidth);
+    popupHeight_         = padding_ * 2 + static_cast<int>(pageItems_.size()) * rowHeight_ + footerHeight_;
 
     // モニター作業領域へクランプして配置
     RECT workRect{0, 0, ::GetSystemMetrics(SM_CXSCREEN), ::GetSystemMetrics(SM_CYSCREEN)};
@@ -205,6 +361,8 @@ void CandidateWindow::show(const ipc::CandidateList& candidates,
         return;
     }
 
+    applyThemeAndDwmAttributes();
+
     const int dpiY = queryDpiYForRect(targetRect);
     ensureFont(dpiY);
     computeLayoutAndPosition(targetRect, dpiY);
@@ -223,7 +381,8 @@ void CandidateWindow::hide() noexcept {
 }
 
 void CandidateWindow::destroy() noexcept {
-    visible_ = false;
+    visible_        = false;
+    dwmInitialized_ = false;
     if (hwnd_ != nullptr && ::IsWindow(hwnd_)) {
         ::DestroyWindow(hwnd_);
     }
@@ -232,9 +391,9 @@ void CandidateWindow::destroy() noexcept {
         ::DeleteObject(font_);
         font_ = nullptr;
     }
-    if (smallFont_ != nullptr) {
-        ::DeleteObject(smallFont_);
-        smallFont_ = nullptr;
+    if (indexFont_ != nullptr) {
+        ::DeleteObject(indexFont_);
+        indexFont_ = nullptr;
     }
     fontDpiY_ = 0;
 }
@@ -255,6 +414,8 @@ void CandidateWindow::paint(HDC hdc) noexcept {
     const int h = rc.bottom - rc.top;
     if (w <= 0 || h <= 0) return;
 
+    const ThemePalette& pal = darkTheme_ ? kDarkPalette : kLightPalette;
+
     // ダブルバッファ描画でフリッカーを防止
     HDC     memDc  = ::CreateCompatibleDC(hdc);
     HBITMAP memBmp = memDc ? ::CreateCompatibleBitmap(hdc, w, h) : nullptr;
@@ -265,66 +426,89 @@ void CandidateWindow::paint(HDC hdc) noexcept {
     }
     HGDIOBJ oldBmp = ::SelectObject(memDc, memBmp);
 
-    HBRUSH bgBrush = ::CreateSolidBrush(kColorBg);
+    HBRUSH bgBrush = ::CreateSolidBrush(pal.bg);
     ::FillRect(memDc, &rc, bgBrush);
     ::DeleteObject(bgBrush);
 
     ::SetBkMode(memDc, TRANSPARENT);
     HGDIOBJ oldFont = font_ ? ::SelectObject(memDc, font_) : nullptr;
 
-    const int dpiY   = fontDpiY_ > 0 ? fontDpiY_ : 96;
-    const int idxCol = scaleByDpi(24, dpiY);
+    const int dpiY         = fontDpiY_ > 0 ? fontDpiY_ : 96;
+    const int rowMarginX   = scaleByDpi(4, dpiY);
+    const int rowInsetY    = (std::max)(1, scaleByDpi(1, dpiY));
+    const int pillDiameter = scaleByDpi(8, dpiY);
+    const int barW         = (std::max)(2, scaleByDpi(3, dpiY));
+    const int barMarginX   = scaleByDpi(2, dpiY);
+    const int barInsetY    = scaleByDpi(4, dpiY);
+    const int idxStartX    = scaleByDpi(8, dpiY);
+    const int idxColW      = scaleByDpi(18, dpiY);
+    const int textRightPad = scaleByDpi(10, dpiY);
 
     for (std::size_t i = 0; i < pageItems_.size(); ++i) {
         const int y0 = padding_ + static_cast<int>(i) * rowHeight_;
-        RECT rowRc{padding_, y0, w - padding_, y0 + rowHeight_};
+        RECT rowRc{rowMarginX, y0 + rowInsetY, w - rowMarginX, y0 + rowHeight_ - rowInsetY};
 
         const bool isSelected = (static_cast<std::uint32_t>(i) == selectedLocal_);
         const bool isHovered  = (static_cast<int>(i) == hoverRow_ && !isSelected);
 
-        if (isSelected || isHovered) {
-            HBRUSH hiBrush = ::CreateSolidBrush(isSelected ? kColorSelBg : kColorHoverBg);
-            ::FillRect(memDc, &rowRc, hiBrush);
-            ::DeleteObject(hiBrush);
+        if (isSelected) {
+            drawRoundedFilledRect(memDc, rowRc, pillDiameter, pal.selBg);
+
+            RECT barRc{
+                rowRc.left + barMarginX,
+                rowRc.top + barInsetY,
+                rowRc.left + barMarginX + barW,
+                rowRc.bottom - barInsetY,
+            };
+            drawRoundedFilledRect(memDc, barRc, barW, pal.selAccent);
+        } else if (isHovered) {
+            drawRoundedFilledRect(memDc, rowRc, pillDiameter, pal.hoverBg);
         }
 
-        // 番号ラベル (1..9)
-        const std::wstring idxLabel = std::to_wstring(i + 1) + L".";
-        RECT idxRc{rowRc.left + scaleByDpi(4, dpiY), rowRc.top, rowRc.left + idxCol, rowRc.bottom};
-        ::SetTextColor(memDc, isSelected ? kColorSelIndex : kColorIndexText);
+        // 番号ラベル (ピリオドなしの 1..9, Segoe UI 11px)
+        if (indexFont_ != nullptr) ::SelectObject(memDc, indexFont_);
+        const std::wstring idxLabel = std::to_wstring(i + 1);
+        RECT idxRc{rowRc.left + idxStartX, rowRc.top, rowRc.left + idxStartX + idxColW, rowRc.bottom};
+        ::SetTextColor(memDc, isSelected ? pal.selIndexText : pal.indexText);
         ::DrawTextW(memDc, idxLabel.c_str(), static_cast<int>(idxLabel.size()), &idxRc,
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
-        // 候補文字列
-        RECT textRc{rowRc.left + idxCol, rowRc.top, rowRc.right - scaleByDpi(6, dpiY), rowRc.bottom};
-        ::SetTextColor(memDc, isSelected ? kColorSelText : kColorText);
+        // 候補文字列 (Yu Gothic UI 14px)
+        if (font_ != nullptr) ::SelectObject(memDc, font_);
+        RECT textRc{idxRc.right + scaleByDpi(2, dpiY), rowRc.top, rowRc.right - textRightPad, rowRc.bottom};
+        ::SetTextColor(memDc, isSelected ? pal.selText : pal.text);
         ::DrawTextW(memDc, pageItems_[i].c_str(), static_cast<int>(pageItems_[i].size()), &textRc,
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     }
 
     // フッター（ページインジケータ）
     RECT footerRc{1, h - footerHeight_ - 1, w - 1, h - 1};
-    HBRUSH footBrush = ::CreateSolidBrush(kColorFooterBg);
+    HBRUSH footBrush = ::CreateSolidBrush(pal.footerBg);
     ::FillRect(memDc, &footerRc, footBrush);
     ::DeleteObject(footBrush);
 
-    HPEN divPen = ::CreatePen(PS_SOLID, 1, kColorDivider);
+    HPEN divPen = ::CreatePen(PS_SOLID, 1, pal.divider);
     HGDIOBJ oldPen = ::SelectObject(memDc, divPen);
     ::MoveToEx(memDc, 1, footerRc.top, nullptr);
     ::LineTo(memDc, w - 1, footerRc.top);
     ::SelectObject(memDc, oldPen);
     ::DeleteObject(divPen);
 
-    if (smallFont_ != nullptr) ::SelectObject(memDc, smallFont_);
+    if (indexFont_ != nullptr) ::SelectObject(memDc, indexFont_);
     const std::wstring footerText =
         L"Mokz  " + std::to_wstring(pageNumber_) + L"/" + std::to_wstring(totalPages_);
-    RECT footerTextRc{footerRc.left + padding_, footerRc.top, footerRc.right - padding_, footerRc.bottom};
-    ::SetTextColor(memDc, kColorFooterText);
+    RECT footerTextRc{
+        footerRc.left + scaleByDpi(8, dpiY),
+        footerRc.top,
+        footerRc.right - scaleByDpi(8, dpiY),
+        footerRc.bottom,
+    };
+    ::SetTextColor(memDc, pal.footerText);
     ::DrawTextW(memDc, footerText.c_str(), static_cast<int>(footerText.size()), &footerTextRc,
                 DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
-    // 外枠
-    HBRUSH borderBrush = ::CreateSolidBrush(kColorBorder);
+    // 1px の繊細な外枠
+    HBRUSH borderBrush = ::CreateSolidBrush(pal.border);
     ::FrameRect(memDc, &rc, borderBrush);
     ::DeleteObject(borderBrush);
 

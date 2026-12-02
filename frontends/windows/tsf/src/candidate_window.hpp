@@ -39,6 +39,7 @@ public:
 private:
     bool ensureCreated(HWND ownerHint) noexcept;
     void ensureFont(int dpiY) noexcept;
+    void applyThemeAndDwmAttributes() noexcept;
     void computeLayoutAndPosition(const RECT& targetRect, int dpiY) noexcept;
     int  hitTestRow(int x, int y) const noexcept;
     void paint(HDC hdc) noexcept;
@@ -47,12 +48,15 @@ private:
     static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     LRESULT handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) noexcept;
 
-    HWND  hwnd_     = nullptr;
-    HFONT font_     = nullptr;
-    HFONT smallFont_ = nullptr;
-    int   fontDpiY_ = 0;
+    HWND  hwnd_      = nullptr;
+    HFONT font_      = nullptr;
+    HFONT indexFont_ = nullptr;
+    int   fontDpiY_  = 0;
 
     bool                       visible_       = false;
+    bool                       darkTheme_     = false;
+    bool                       dwmInitialized_ = false;
+    bool                       lastDwmDark_   = false;
     std::uint32_t              pageStart_     = 0;
     std::uint32_t              selectedLocal_ = 0;
     std::uint32_t              pageNumber_    = 1;
@@ -62,10 +66,10 @@ private:
     bool                       trackingMouse_ = false;
 
     // 現在 DPI でスケーリング済みの描画メトリクス
-    int padding_      = 6;
-    int rowHeight_    = 26;
-    int footerHeight_ = 20;
-    int popupWidth_   = 220;
+    int padding_      = 4;
+    int rowHeight_    = 25;
+    int footerHeight_ = 18;
+    int popupWidth_   = 130;
     int popupHeight_  = 60;
 
     SelectCallback selectCallback_;
