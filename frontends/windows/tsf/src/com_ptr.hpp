@@ -5,6 +5,7 @@
 
 #include "tsf_compat.hpp"
 
+#include <cstddef>
 #include <utility>
 
 namespace mokz::tsf {

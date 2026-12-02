@@ -71,8 +71,8 @@ if(MOKZ_BUILD_CORE)
         "${CMAKE_CURRENT_SOURCE_DIR}/third_party/marisa/lib"
     )
     if(MSVC)
-        # 外部ライブラリの MSVC 警告を局所抑制
-        target_compile_options(marisa_static PRIVATE /W0 /utf-8)
+        # 外部ライブラリの MSVC 警告を局所抑制（C++20 __cplusplus マクロ整合のため /Zc:__cplusplus を付与）
+        target_compile_options(marisa_static PRIVATE /W0 /utf-8 /Zc:__cplusplus)
         target_compile_definitions(marisa_static PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
     endif()
 

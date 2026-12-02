@@ -1,6 +1,6 @@
 function(mokz_configure_test_target target)
     if(MSVC)
-        target_compile_options(${target} PRIVATE /utf-8 /W4 /permissive- /EHsc)
+        target_compile_options(${target} PRIVATE /utf-8 /W4 /permissive- /EHsc /Zc:__cplusplus)
     else()
         target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
     endif()
