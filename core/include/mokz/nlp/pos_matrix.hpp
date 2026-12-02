@@ -1,5 +1,6 @@
 #pragma once
 
+#include "mokz/input/kana_utils.hpp"
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -35,7 +36,17 @@ public:
     }
 
     static POS classify(std::string_view word, std::string_view yomi) noexcept {
-        if (word == "、" || word == "。" || word == "！" || word == "？" || word == "・") return POS_PUNCT;
+        if (word == "、" || word == "。" || word == "！" || word == "？" || word == "・" ||
+            word == "「" || word == "」" || word == "『" || word == "』" || word == "〜") {
+            return POS_PUNCT;
+        }
+        if (!word.empty() && KanaUtils::countUtf8Chars(word) == 1) {
+            size_t pos = 0;
+            const uint32_t cp = KanaUtils::decodeUtf8(word, pos);
+            if (KanaUtils::isJapanesePunctuationOrSymbol(cp)) {
+                return POS_PUNCT;
+            }
+        }
         if (word == "は" || word == "が" || word == "を" || word == "に" ||
             word == "へ" || word == "と" || word == "で" || word == "から" ||
             word == "より" || word == "も" || word == "の" || word == "ね" ||

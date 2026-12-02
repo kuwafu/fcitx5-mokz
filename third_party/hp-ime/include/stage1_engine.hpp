@@ -11,10 +11,24 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
 namespace hp_ime {
+
+struct ExactTokenEntry {
+    std::string surface;
+    int16_t     cost;
+    uint16_t    left_pos_id;
+    uint16_t    right_pos_id;
+};
+
+struct PredictiveEntry {
+    std::string yomi;
+    std::string surface;
+    int32_t     score;
+};
 
 struct WordSegment {
     std::string yomi;
@@ -65,12 +79,44 @@ public:
         return false;
     }
 
+    static inline bool isPureKatakana(std::string_view s) noexcept {
+        if (s.empty()) return false;
+        size_t i = 0;
+        while (i < s.size()) {
+            const unsigned char c0 = static_cast<unsigned char>(s[i]);
+            if (c0 != 0xE3 || i + 2 >= s.size()) return false;
+            const unsigned char c1 = static_cast<unsigned char>(s[i + 1]);
+            const unsigned char c2 = static_cast<unsigned char>(s[i + 2]);
+            const uint32_t cp = ((static_cast<uint32_t>(c0) & 0x0F) << 12) |
+                                ((static_cast<uint32_t>(c1) & 0x3F) << 6) |
+                                (static_cast<uint32_t>(c2) & 0x3F);
+            if (!((cp >= 0x30A1 && cp <= 0x30F6) || cp == 0x30FB || cp == 0x30FC)) {
+                return false;
+            }
+            i += 3;
+        }
+        return true;
+    }
+
+    static inline int32_t shortTokenPenalty(std::string_view surface, int char_len, int16_t tok_cost) noexcept {
+        if (char_len < 2 || char_len > 4) return 0;
+        if (isPureKatakana(surface)) {
+            if (tok_cost >= 8500) return 4500;
+            if (tok_cost >= 6500) return 2800;
+            return 600;
+        }
+        if (tok_cost >= 8000) {
+            return 2500;
+        }
+        return 0;
+    }
+
     static constexpr size_t  kMaxChars          = Stage1Workspace::kMaxChars;
     static constexpr size_t  kMaxArenaNodes     = Stage1Workspace::kMaxArenaNodes;
     static constexpr size_t  kBucketCap         = Stage1Workspace::kBucketCap;
     static constexpr size_t  kPrePruneWidth     = 36;   // Stage 1a: POS粗削り幅
     static constexpr size_t  kBeamWidth         = 20;   // Stage 1b: 4-gram確定ビーム幅
-    static constexpr size_t  kMaxTokensPerSlice = 16;   // 同一読みスライスあたり最大展開語数
+    static constexpr size_t  kMaxTokensPerSlice = 24;   // 同一読みスライスあたり最大展開語数
     static constexpr int32_t kMarginCutoff      = 5500; // 相対マージン足切り閾値
     static constexpr int32_t kInfCost           = 1000000000;
 
@@ -385,6 +431,10 @@ public:
                 for (uint32_t ti = 0; ti < t_limit; ++ti) {
                     const uint32_t tok_idx = t_start + ti;
                     const WordToken& tok = tokens_[tok_idx];
+                    const int char_len = end_char - pos;
+                    const std::string_view surf(str_pool_ + tok.string_offset);
+                    const int32_t tok_eff_cost = static_cast<int32_t>(tok.cost) +
+                                                 shortTokenPenalty(surf, char_len, tok.cost);
 
                     int32_t best_c1 = kInfCost, best_c2 = kInfCost;
                     int32_t best_p1 = -1,       best_p2 = -1;
@@ -392,7 +442,7 @@ public:
                     for (uint16_t bi = 0; bi < b_cnt; ++bi) {
                         const int32_t p_idx = static_cast<int32_t>(b_start + bi);
                         const BeamNode& prev = ws.arena[p_idx];
-                        const int32_t c = prev.cum_cost + getPosCost(prev.right_pos_id, tok.left_pos_id) + tok.cost;
+                        const int32_t c = prev.cum_cost + getPosCost(prev.right_pos_id, tok.left_pos_id) + tok_eff_cost;
                         if (c < best_c1) {
                             best_c2 = best_c1; best_p2 = best_p1;
                             best_c1 = c;       best_p1 = p_idx;
@@ -475,6 +525,8 @@ public:
             return a.total_cost < b.total_cost;
         });
 
+        std::unordered_set<std::string> seen_candidates;
+        seen_candidates.reserve(top_n * 2);
         std::string_view piece_buf[kMaxChars];
         for (uint16_t i = 0; i < f_cnt && out_candidates.size() < top_n; ++i) {
             int p_len = 0;
@@ -495,7 +547,7 @@ public:
             for (int k = p_len - 1; k >= 0; --k) {
                 candidate.append(piece_buf[k]);
             }
-            if (std::find(out_candidates.begin(), out_candidates.end(), candidate) == out_candidates.end()) {
+            if (seen_candidates.insert(candidate).second) {
                 out_candidates.push_back(std::move(candidate));
                 if (out_costs) out_costs->push_back(finals[i].total_cost);
                 if (out_segments) {
@@ -565,6 +617,118 @@ public:
         decodeTopN(ws, yomi, top_n, out_candidates, &out_costs);
     }
 
+    // MARISA-Trie 完全一致の全該当エントリを単体コスト昇順・重複排除して返す（単漢字・単語大放出用）
+    void exactLookupTokens(
+        std::string_view yomi,
+        size_t max_tokens,
+        std::vector<ExactTokenEntry>& out_entries
+    ) const {
+        out_entries.clear();
+        if (yomi.empty() || !isInitialized() || max_tokens == 0) return;
+
+        marisa::Agent agent;
+        agent.set_query(yomi.data(), yomi.size());
+        if (!trie_.lookup(agent)) return;
+
+        const size_t kid = agent.key().id();
+        const uint32_t t_start = token_offsets_[kid];
+        const uint32_t t_end   = token_offsets_[kid + 1];
+        if (t_end <= t_start) return;
+
+        std::vector<ExactTokenEntry> raw;
+        raw.reserve(t_end - t_start);
+        for (uint32_t ti = t_start; ti < t_end; ++ti) {
+            const WordToken& tok = tokens_[ti];
+            const char* surf = str_pool_ + tok.string_offset;
+            if (!surf || !*surf) continue;
+            raw.push_back(ExactTokenEntry{
+                std::string(surf),
+                tok.cost,
+                tok.left_pos_id,
+                tok.right_pos_id
+            });
+        }
+
+        std::stable_sort(raw.begin(), raw.end(), [](const ExactTokenEntry& a, const ExactTokenEntry& b) {
+            return a.cost < b.cost;
+        });
+
+        std::unordered_set<std::string> seen;
+        seen.reserve(std::min(max_tokens, raw.size()) * 2);
+        for (auto& e : raw) {
+            if (seen.insert(e.surface).second) {
+                out_entries.push_back(std::move(e));
+                if (out_entries.size() >= max_tokens) break;
+            }
+        }
+    }
+
+    // 複数プレフィックスに対する MARISA-Trie 前方一致予測検索（未確定子音からのリアルタイム予測用）
+    void predictiveSearch(
+        const std::vector<std::string>& prefixes,
+        size_t max_results,
+        std::vector<PredictiveEntry>& out_entries
+    ) const {
+        out_entries.clear();
+        if (prefixes.empty() || !isInitialized() || max_results == 0) return;
+
+        std::vector<PredictiveEntry> collected;
+        collected.reserve(max_results * 4);
+
+        const size_t budget_per_prefix = std::max<size_t>(400, 3000 / prefixes.size());
+        std::vector<ExactTokenEntry> exact_buf;
+        marisa::Agent agent;
+
+        for (const std::string& prefix : prefixes) {
+            if (prefix.empty()) continue;
+
+            // 1. プレフィックス完全一致を優先収集
+            exactLookupTokens(prefix, 8, exact_buf);
+            for (const auto& e : exact_buf) {
+                const int32_t pen = isPureKatakana(e.surface) && e.cost >= 8000 ? 4500 : 0;
+                collected.push_back(PredictiveEntry{prefix, e.surface, static_cast<int32_t>(e.cost) + pen});
+            }
+
+            // 2. 前方一致探索
+            agent.set_query(prefix.data(), prefix.size());
+            size_t scanned_keys = 0;
+            while (scanned_keys < budget_per_prefix && trie_.predictive_search(agent)) {
+                ++scanned_keys;
+                const std::string_view key_sv(agent.key().ptr(), agent.key().length());
+                if (key_sv.size() > prefix.size() + 18) continue;
+
+                const size_t kid = agent.key().id();
+                const uint32_t t_start = token_offsets_[kid];
+                const uint32_t t_end   = token_offsets_[kid + 1];
+                const uint32_t t_limit = std::min<uint32_t>(t_end - t_start, 3u);
+                const int32_t len_pen  = static_cast<int32_t>(key_sv.size() - prefix.size()) * 220;
+
+                for (uint32_t ti = 0; ti < t_limit; ++ti) {
+                    const WordToken& tok = tokens_[t_start + ti];
+                    const std::string_view surf(str_pool_ + tok.string_offset);
+                    if (surf.empty()) continue;
+                    const int32_t kata_pen = (isPureKatakana(surf) && tok.cost >= 8000) ? 4500 : 0;
+                    const int32_t score = static_cast<int32_t>(tok.cost) + len_pen + kata_pen;
+                    collected.push_back(PredictiveEntry{std::string(key_sv), std::string(surf), score});
+                }
+            }
+        }
+
+        std::stable_sort(collected.begin(), collected.end(),
+                         [](const PredictiveEntry& a, const PredictiveEntry& b) {
+                             return a.score < b.score;
+                         });
+
+        std::unordered_set<std::string> seen;
+        seen.reserve(max_results * 2);
+        for (auto& item : collected) {
+            if (seen.insert(item.surface).second) {
+                out_entries.push_back(std::move(item));
+                if (out_entries.size() >= max_results) break;
+            }
+        }
+    }
+
 private:
     inline void finalizePositionBeam(
         Stage1Workspace& ws,
@@ -598,6 +762,17 @@ private:
             const HybridLMScore lm = evaluateHybrid4Gram(
                 prev.w_hash[0], prev.w_hash[1], prev.w_hash[2], w4, node.depth);
             node.cum_cost += lm.cost_adjustment;
+
+            if (node.token_idx != UINT32_MAX && lm.matched_order == 0) {
+                const int char_len = static_cast<int>(node.end_char) - static_cast<int>(node.start_char);
+                if (char_len >= 2 && char_len <= 4) {
+                    const WordToken& tok = tokens_[node.token_idx];
+                    const std::string_view surf(str_pool_ + tok.string_offset);
+                    if (isPureKatakana(surf) || tok.cost >= 7000) {
+                        node.cum_cost += 2000;
+                    }
+                }
+            }
 
             if (node.cum_cost < best_step_cost) {
                 best_step_cost = node.cum_cost;

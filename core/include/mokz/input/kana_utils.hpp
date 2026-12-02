@@ -53,6 +53,90 @@ public:
         return std::string(str.substr(byteStart, byteEnd - byteStart));
     }
 
+    static size_t charIndexToByteOffset(std::string_view str, int charIndex) noexcept {
+        if (charIndex <= 0 || str.empty()) return 0;
+        int curChar = 0;
+        size_t i = 0;
+        while (i < str.size() && curChar < charIndex) {
+            const unsigned char c = static_cast<unsigned char>(str[i]);
+            size_t step = 1;
+            if ((c & 0x80) == 0) step = 1;
+            else if ((c & 0xE0) == 0xC0) step = 2;
+            else if ((c & 0xF0) == 0xE0) step = 3;
+            else if ((c & 0xF8) == 0xF0) step = 4;
+            i += (i + step <= str.size()) ? step : (str.size() - i);
+            ++curChar;
+        }
+        return i;
+    }
+
+    static std::string insertAtUtf8Char(std::string_view str, int charIndex, std::string_view ins) {
+        if (ins.empty()) return std::string(str);
+        const size_t bytePos = charIndexToByteOffset(str, charIndex);
+        std::string out;
+        out.reserve(str.size() + ins.size());
+        out.append(str.substr(0, bytePos));
+        out.append(ins);
+        out.append(str.substr(bytePos));
+        return out;
+    }
+
+    static bool eraseUtf8CharAt(std::string& str, int charIndex) {
+        if (charIndex < 0 || str.empty()) return false;
+        const size_t startByte = charIndexToByteOffset(str, charIndex);
+        if (startByte >= str.size()) return false;
+        const size_t endByte = charIndexToByteOffset(str, charIndex + 1);
+        str.erase(startByte, endByte - startByte);
+        return true;
+    }
+
+    static uint32_t charAtUtf8Index(std::string_view str, int charIndex) noexcept {
+        if (charIndex < 0 || str.empty()) return 0;
+        size_t bytePos = charIndexToByteOffset(str, charIndex);
+        if (bytePos >= str.size()) return 0;
+        return decodeUtf8(str, bytePos);
+    }
+
+    static constexpr bool isJapanesePunctuationOrSymbol(uint32_t cp) noexcept {
+        switch (cp) {
+        case 0x3000: // 全角スペース
+        case 0x3001: // 、
+        case 0x3002: // 。
+        case 0x3008: // 〈
+        case 0x3009: // 〉
+        case 0x300A: // 《
+        case 0x300B: // 》
+        case 0x300C: // 「
+        case 0x300D: // 」
+        case 0x300E: // 『
+        case 0x300F: // 』
+        case 0x3010: // 【
+        case 0x3011: // 】
+        case 0x3014: // 〔
+        case 0x3015: // 〕
+        case 0x301C: // 〜
+        case 0x30FB: // ・
+        case 0x2025: // ‥
+        case 0x2026: // …
+        case 0xFF01: // ！
+        case 0xFF08: // （
+        case 0xFF09: // ）
+        case 0xFF0C: // ，
+        case 0xFF0E: // ．
+        case 0xFF1A: // ：
+        case 0xFF1B: // ；
+        case 0xFF1F: // ？
+        case 0xFF3B: // ［
+        case 0xFF3D: // ］
+        case 0xFF5B: // ｛
+        case 0xFF5D: // ｝
+        case 0xFF5E: // ～
+            return true;
+        default:
+            return false;
+        }
+    }
+
     static void appendUtf8(std::string& out, uint32_t cp) {
         if (cp <= 0x7F) {
             out.push_back(static_cast<char>(cp));

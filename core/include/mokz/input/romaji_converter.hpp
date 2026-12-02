@@ -1,9 +1,11 @@
 #pragma once
 
+#include <algorithm>
 #include <cctype>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
 
 namespace mokz {
 
@@ -96,6 +98,54 @@ public:
 
     const std::string& pending() const noexcept { return pending_; }
     void clear() noexcept { pending_.clear(); }
+
+    // 未確定ローマ字バッファ（例: "k", "sh"）から展開可能な最小かなプレフィックス集合を返す
+    std::vector<std::string> expandPendingPrefixes() const {
+        return expandPendingPrefixes(pending_);
+    }
+
+    std::vector<std::string> expandPendingPrefixes(std::string_view pending) const {
+        if (pending.empty()) {
+            return {""};
+        }
+        std::vector<std::string> raw;
+        if (pending == "n") {
+            raw.emplace_back("ん");
+        }
+        for (const auto& [key, val] : table_) {
+            if (key.size() >= pending.size() && key.compare(0, pending.size(), pending) == 0) {
+                raw.push_back(val);
+            }
+        }
+        if (raw.empty()) {
+            return {};
+        }
+        std::sort(raw.begin(), raw.end(), [](const std::string& a, const std::string& b) {
+            if (a.size() != b.size()) return a.size() < b.size();
+            return a < b;
+        });
+        raw.erase(std::unique(raw.begin(), raw.end()), raw.end());
+
+        // 既により短いプレフィックスを接頭辞に持つ長い候補（例: "き" があるときの "きゃ"）を除外
+        std::vector<std::string> minimal;
+        if (pending == "n") {
+            minimal.emplace_back("ん");
+        }
+        for (const auto& item : raw) {
+            if (pending == "n" && item == "ん") continue;
+            bool covered = false;
+            for (const auto& shorter : minimal) {
+                if (item.size() > shorter.size() && item.compare(0, shorter.size(), shorter) == 0) {
+                    covered = true;
+                    break;
+                }
+            }
+            if (!covered) {
+                minimal.push_back(item);
+            }
+        }
+        return minimal;
+    }
 
 private:
     std::string pending_;

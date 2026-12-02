@@ -69,9 +69,14 @@ public:
                                   : fcitx::TextFormatFlag::Underline;
             text.append(seg.text, flag);
         }
+        const std::string fullPreedit = text.toString();
+        const int safeCursorByte = std::clamp(
+            out.preeditCursorByte, 0, static_cast<int>(fullPreedit.size()));
+        text.setCursor(safeCursorByte);
         setClientOrServerPreedit(ic, text);
 
         if (!out.candidates.visible || out.candidates.items.empty()) {
+            ic->inputPanel().setAuxDown(fcitx::Text());
             ic->inputPanel().setCandidateList(nullptr);
             ic->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
             return;
@@ -104,12 +109,19 @@ public:
         }
 
         const int totalPages = candidateList->totalPages();
+        int targetPage = 0;
         if (totalPages > 0) {
-            const int targetPage = std::clamp(safeIndex / pageSize, 0, totalPages - 1);
+            targetPage = std::clamp(safeIndex / pageSize, 0, totalPages - 1);
             candidateList->setPage(targetPage);
         }
         candidateList->setGlobalCursorIndex(safeIndex);
 
+        if (totalPages > 1) {
+            ic->inputPanel().setAuxDown(fcitx::Text(
+                std::to_string(targetPage + 1) + "/" + std::to_string(totalPages)));
+        } else {
+            ic->inputPanel().setAuxDown(fcitx::Text());
+        }
         ic->inputPanel().setCandidateList(std::move(candidateList));
         ic->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
     }

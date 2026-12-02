@@ -16,10 +16,15 @@ namespace mokz {
 
 class CandidateBuilder {
 public:
+    static constexpr size_t kMaxInputtingSuggestions = 50;
+    static constexpr size_t kMaxConversionCandidates = 200;
+    static constexpr size_t kExactFullDumpLimit      = 190;
+
     static void buildInputtingSuggestions(
         const EngineRuntime& runtime,
         EngineWorkspace& ws,
         const std::string& evalYomi,
+        const std::vector<std::string>& expandedPendingPrefixes,
         const std::string& rawInput,
         const std::set<int>& forcedBoundaries,
         std::vector<std::string>& outCandidates,
@@ -27,192 +32,107 @@ public:
     {
         outCandidates.clear();
         outIsWhole.clear();
-        if (evalYomi.empty()) return;
+
+        const bool hasPending = !(expandedPendingPrefixes.empty() ||
+                                  (expandedPendingPrefixes.size() == 1 && expandedPendingPrefixes[0].empty()));
+        if (evalYomi.empty() && !hasPending) return;
 
         const auto& history = runtime.history();
         std::unordered_set<std::string> seen;
+        seen.reserve(kMaxInputtingSuggestions * 2);
+
         auto pushCandidate = [&](const std::string& w) {
+            if (outCandidates.size() >= kMaxInputtingSuggestions) return;
             if (!w.empty() && seen.insert(w).second) {
                 outCandidates.push_back(w);
                 outIsWhole.push_back(true);
             }
         };
 
-        // 1. 完全一致する学習履歴
-        for (const auto& dw : history.getDecayExact(evalYomi)) {
-            pushCandidate(dw);
-        }
-        for (const auto& cw : history.getCommitExact(evalYomi)) {
-            pushCandidate(cw);
-        }
-
-        // 2. リアルタイム Viterbi 変換結果
-        auto liveSegments = ViterbiEngine::convertToSegments(runtime, ws, evalYomi, forcedBoundaries);
-        std::string fullViterbi;
-        for (const auto& seg : liveSegments) {
-            fullViterbi += seg.word;
-        }
-        if (!fullViterbi.empty()) {
-            pushCandidate(fullViterbi);
-        }
-
-        // 3. Stage1Engine による上位変換候補
-        if (runtime.enginesReady()) {
-            std::vector<int> fbVec(forcedBoundaries.begin(), forcedBoundaries.end());
-            std::vector<std::string> cands;
-            std::vector<int32_t> costs;
-            try {
-                runtime.stage1().decodeTopN(ws.stage1(), evalYomi, 8, cands, &costs, &fbVec, nullptr);
-            } catch (...) {
-                cands.clear();
+        std::vector<std::string> searchPrefixes;
+        if (!hasPending) {
+            if (!evalYomi.empty()) {
+                searchPrefixes.push_back(evalYomi);
             }
-            std::vector<std::pair<int32_t, std::string>> scored;
-            scored.reserve(cands.size());
-            for (size_t i = 0; i < cands.size(); ++i) {
-                scored.push_back({i < costs.size() ? costs[i] : 0, cands[i]});
-            }
-            std::sort(scored.begin(), scored.end(),
-                      [](const auto& a, const auto& b) { return a.first < b.first; });
-            for (const auto& item : scored) {
-                pushCandidate(item.second);
-                if (outCandidates.size() >= 6) break;
-            }
-        }
-
-        // 4. 短い単語のみの前方一致サジェスト (+4文字/12バイト以内)
-        for (const auto& dw : history.getDecayPrefix(evalYomi)) {
-            pushCandidate(dw);
-        }
-        for (const auto& cw : history.getCommitPrefix(evalYomi)) {
-            pushCandidate(cw);
-        }
-
-        pushCandidate(KanaUtils::applyFnConversion(evalYomi, rawInput, FnKey::F7));
-        pushCandidate(evalYomi);
-    }
-
-    static void buildConversionCandidates(
-        const EngineRuntime& runtime,
-        EngineWorkspace& ws,
-        const std::string& currentPreedit,
-        const std::string& rawInput,
-        const std::vector<ViterbiSegment>& currentSegments,
-        int focusedSegmentIndex,
-        bool segmentEdited,
-        std::vector<std::string>& outCandidates,
-        std::vector<bool>& outIsWhole)
-    {
-        outCandidates.clear();
-        outIsWhole.clear();
-        if (currentSegments.empty()) return;
-
-        const auto& history = runtime.history();
-        std::unordered_set<std::string> seen;
-        auto pushCandidate = [&](const std::string& w, bool isWhole) {
-            if (!w.empty() && seen.insert(w).second) {
-                outCandidates.push_back(w);
-                outIsWhole.push_back(isWhole);
-            }
-        };
-
-        std::string fullViterbiSentence;
-        for (const auto& seg : currentSegments) {
-            fullViterbiSentence += seg.word;
-        }
-        const std::string fullKata = KanaUtils::applyFnConversion(currentPreedit, rawInput, FnKey::F7);
-
-        if (!segmentEdited && focusedSegmentIndex == 0) {
-            if (!fullViterbiSentence.empty()) {
-                pushCandidate(fullViterbiSentence, true);
-            }
-            for (const auto& dw : history.getDecayExact(currentPreedit)) {
-                pushCandidate(dw, true);
-            }
-            if (currentSegments.size() <= 1) {
-                pushCandidate(fullKata, true);
-                pushCandidate(currentPreedit, true);
-            }
-        }
-
-        const bool segIsWhole = (currentSegments.size() <= 1);
-        if (focusedSegmentIndex >= 0 && focusedSegmentIndex < static_cast<int>(currentSegments.size())) {
-            const auto& activeSeg         = currentSegments[static_cast<size_t>(focusedSegmentIndex)];
-            const std::string& stemYomi   = activeSeg.stemYomi.empty() ? activeSeg.yomi : activeSeg.stemYomi;
-            const std::string& suffixWord = activeSeg.suffixWord;
-
-            pushCandidate(activeSeg.word, segIsWhole);
-
-            for (const auto& dw : history.getDecayExact(activeSeg.yomi)) {
-                pushCandidate(dw, segIsWhole);
-            }
-            if (!suffixWord.empty()) {
-                for (const auto& dw : history.getDecayExact(stemYomi)) {
-                    pushCandidate(dw + suffixWord, segIsWhole);
+        } else {
+            searchPrefixes.reserve(expandedPendingPrefixes.size());
+            for (const auto& p : expandedPendingPrefixes) {
+                if (!p.empty()) {
+                    searchPrefixes.push_back(evalYomi + p);
                 }
             }
-
-            const auto commitSnapshot = history.getCommitHistorySnapshot();
-            for (const auto& entry : commitSnapshot) {
-                if (entry.first == stemYomi) {
-                    pushCandidate(entry.second + suffixWord, segIsWhole);
-                } else if (entry.first == activeSeg.yomi) {
-                    pushCandidate(entry.second, segIsWhole);
-                }
+            if (searchPrefixes.empty() && !evalYomi.empty()) {
+                searchPrefixes.push_back(evalYomi);
             }
-
-            auto searchStage1Exact = [&](const std::string& qYomi, const std::string& tailSuffix) {
-                if (qYomi.empty() || !runtime.enginesReady()) return;
-                std::vector<std::string> cands;
-                std::vector<int32_t> costs;
-                try {
-                    runtime.stage1().decodeTopN(ws.stage1(), qYomi, 8, cands, &costs, nullptr, nullptr);
-                } catch (...) {
-                    return;
-                }
-                std::vector<std::pair<int32_t, std::string>> scored;
-                scored.reserve(cands.size());
-                for (size_t i = 0; i < cands.size(); ++i) {
-                    scored.push_back({i < costs.size() ? costs[i] : 0, cands[i]});
-                }
-                std::sort(scored.begin(), scored.end(),
-                          [](const auto& a, const auto& b) { return a.first < b.first; });
-                for (const auto& item : scored) {
-                    std::string cand = item.second;
-                    if (!tailSuffix.empty()) {
-                        if (cand.size() < tailSuffix.size() ||
-                            cand.compare(cand.size() - tailSuffix.size(), tailSuffix.size(), tailSuffix) != 0) {
-                            cand += tailSuffix;
-                        }
-                    }
-                    pushCandidate(cand, segIsWhole);
-                }
-            };
-
-            searchStage1Exact(stemYomi, suffixWord);
-
-            static const char* const kInflections[] = {
-                "ました", "ません", "ている", "ていた", "ていて",
-                "した", "して", "ます", "です", "ない", "たい", "から", "まで",
-                "た", "て", "だ", "で", "は", "が", "を", "に", "へ", "と", "も", "の"
-            };
-            for (const char* inf : kInflections) {
-                const std::string_view infView(inf);
-                if (activeSeg.yomi.size() > infView.size() + 3 &&
-                    activeSeg.yomi.compare(activeSeg.yomi.size() - infView.size(), infView.size(), infView) == 0) {
-                    const std::string subStem = activeSeg.yomi.substr(0, activeSeg.yomi.size() - infView.size());
-                    if (subStem != stemYomi) {
-                        searchStage1Exact(subStem, std::string(infView));
-                    }
-                }
-            }
-
-            pushCandidate(activeSeg.yomi, segIsWhole);
-            pushCandidate(KanaUtils::applyFnConversion(activeSeg.yomi, "", FnKey::F7), segIsWhole);
         }
 
-        if (!segmentEdited && currentSegments.size() > 1) {
-            pushCandidate(fullKata, true);
-            pushCandidate(currentPreedit, true);
+        // 1. 最優先: 学習履歴（完全一致）
+        for (const auto& prefix : searchPrefixes) {
+            for (const auto& dw : history.getDecayExact(prefix)) {
+                pushCandidate(dw);
+            }
+            for (const auto& cw : history.getCommitExact(prefix)) {
+                pushCandidate(cw);
+            }
+        }
+
+        // 2. 未確定ローマ字が無い場合はリアルタイム Viterbi + リランク上位候補を積む
+        if (!hasPending && !evalYomi.empty()) {
+            auto liveSegments = ViterbiEngine::convertToSegments(runtime, ws, evalYomi, forcedBoundaries);
+            std::string fullViterbi;
+            for (const auto& seg : liveSegments) {
+                fullViterbi += seg.word;
+            }
+            if (!fullViterbi.empty()) {
+                pushCandidate(fullViterbi);
+            }
+
+            if (runtime.enginesReady()) {
+                std::vector<std::string> ranked;
+                ViterbiEngine::rankTopCandidates(runtime, ws, evalYomi, 8, ranked);
+                for (const auto& c : ranked) {
+                    pushCandidate(c);
+                }
+            }
+        } else if (hasPending && !evalYomi.empty()) {
+            // 末尾 'n' の場合は "ん" を繋げたリアルタイム変換も候補に入れる
+            for (const auto& p : expandedPendingPrefixes) {
+                if (p == "ん") {
+                    const std::string withN = evalYomi + "ん";
+                    auto liveSegments = ViterbiEngine::convertToSegments(runtime, ws, withN, forcedBoundaries);
+                    std::string fullViterbi;
+                    for (const auto& seg : liveSegments) fullViterbi += seg.word;
+                    if (!fullViterbi.empty()) pushCandidate(fullViterbi);
+                    break;
+                }
+            }
+        }
+
+        // 3. 学習履歴（前方一致）
+        for (const auto& prefix : searchPrefixes) {
+            for (const auto& dw : history.getDecayPrefix(prefix)) {
+                pushCandidate(dw);
+            }
+            for (const auto& cw : history.getCommitPrefix(prefix)) {
+                pushCandidate(cw);
+            }
+        }
+
+        // 4. MARISA-Trie 前方一致予測（1文字目未確定子音にも対応、最大 40〜50 件）
+        if (runtime.enginesReady() && !searchPrefixes.empty() &&
+            outCandidates.size() < kMaxInputtingSuggestions) {
+            std::vector<hp_ime::PredictiveEntry> predEntries;
+            runtime.stage1().predictiveSearch(searchPrefixes, kMaxInputtingSuggestions, predEntries);
+            for (const auto& pe : predEntries) {
+                pushCandidate(pe.surface);
+                if (outCandidates.size() >= kMaxInputtingSuggestions) break;
+            }
+        }
+
+        // 5. 確定済みひらがなのカタカナ／そのまま表記フォールバック
+        if (!hasPending && !evalYomi.empty()) {
+            pushCandidate(KanaUtils::applyFnConversion(evalYomi, rawInput, FnKey::F7));
+            pushCandidate(evalYomi);
         }
     }
 
@@ -223,113 +143,127 @@ public:
         const std::string& rawInput,
         const std::vector<ViterbiSegment>& currentSegments,
         int focusedSegmentIndex,
-        bool segmentEdited,
+        bool /*segmentEdited*/,
         std::vector<std::string>& outCandidates,
         std::vector<int>& outCandidateCharLengths,
         std::vector<bool>& outIsWhole)
     {
+        (void)currentPreedit;
+        (void)rawInput;
         outCandidates.clear();
         outCandidateCharLengths.clear();
         outIsWhole.clear();
         if (currentSegments.empty()) return;
 
-        const int totalChars = static_cast<int>(KanaUtils::countUtf8Chars(currentPreedit));
-        const int activeLen = (focusedSegmentIndex >= 0 && focusedSegmentIndex < static_cast<int>(currentSegments.size()))
-            ? currentSegments[static_cast<size_t>(focusedSegmentIndex)].endChar -
-              currentSegments[static_cast<size_t>(focusedSegmentIndex)].startChar
-            : totalChars;
+        if (focusedSegmentIndex < 0 || focusedSegmentIndex >= static_cast<int>(currentSegments.size())) {
+            return;
+        }
 
-        auto pushCandidate = [&](const std::string& w, int len, bool isWhole) {
-            if (w.empty()) return;
-            for (const auto& existing : outCandidates) {
-                if (existing == w) return;
+        const auto& activeSeg  = currentSegments[static_cast<size_t>(focusedSegmentIndex)];
+        const bool segIsWhole  = (currentSegments.size() <= 1);
+        const int  segLen      = std::max(1, activeSeg.endChar - activeSeg.startChar);
+
+        std::unordered_set<std::string> seen;
+        seen.reserve(kMaxConversionCandidates * 2);
+
+        auto pushCandidate = [&](const std::string& w) {
+            if (outCandidates.size() >= kMaxConversionCandidates) return;
+            if (!w.empty() && seen.insert(w).second) {
+                outCandidates.push_back(w);
+                outCandidateCharLengths.push_back(segLen);
+                outIsWhole.push_back(segIsWhole);
             }
-            outCandidates.push_back(w);
-            outCandidateCharLengths.push_back(std::max(1, len));
-            outIsWhole.push_back(isWhole);
         };
 
-        if (!runtime.enginesReady()) {
-            buildConversionCandidates(
-                runtime, ws, currentPreedit, rawInput, currentSegments, focusedSegmentIndex, segmentEdited,
-                outCandidates, outIsWhole);
-            outCandidateCharLengths.clear();
-            for (bool isWhole : outIsWhole) {
-                outCandidateCharLengths.push_back(isWhole ? totalChars : activeLen);
-            }
-            return;
-        }
+        // 1. 現在アクティブな文節の最良候補
+        pushCandidate(activeSeg.word);
 
+        // 2. 学習履歴（完全一致）
         const auto& history = runtime.history();
-
-        std::string fullViterbi;
-        for (const auto& seg : currentSegments) fullViterbi += seg.word;
-
-        if (!segmentEdited && focusedSegmentIndex == 0 && !fullViterbi.empty()) {
-            pushCandidate(fullViterbi, totalChars, true);
+        for (const auto& dw : history.getDecayExact(activeSeg.yomi)) {
+            pushCandidate(dw);
+        }
+        for (const auto& cw : history.getCommitExact(activeSeg.yomi)) {
+            pushCandidate(cw);
         }
 
-        if (focusedSegmentIndex < 0 || focusedSegmentIndex >= static_cast<int>(currentSegments.size())) {
-            pushCandidate(currentPreedit, totalChars, true);
+        const std::string& suffixWord = activeSeg.suffixWord;
+        const std::string& stemYomi   = activeSeg.stemYomi.empty() ? activeSeg.yomi : activeSeg.stemYomi;
+        if (!suffixWord.empty() && stemYomi != activeSeg.yomi) {
+            for (const auto& dw : history.getDecayExact(stemYomi)) {
+                pushCandidate(dw + suffixWord);
+            }
+            for (const auto& cw : history.getCommitExact(stemYomi)) {
+                pushCandidate(cw + suffixWord);
+            }
+        }
+
+        // 3. 句読点・記号トークン専用候補
+        if (KanaUtils::countUtf8Chars(activeSeg.yomi) == 1) {
+            size_t pos = 0;
+            const uint32_t cp = KanaUtils::decodeUtf8(activeSeg.yomi, pos);
+            if (KanaUtils::isJapanesePunctuationOrSymbol(cp)) {
+                pushCandidate(activeSeg.yomi);
+                if (activeSeg.yomi == "。") pushCandidate(".");
+                else if (activeSeg.yomi == "、") pushCandidate(",");
+                else if (activeSeg.yomi == "？") pushCandidate("?");
+                else if (activeSeg.yomi == "！") pushCandidate("!");
+                else if (activeSeg.yomi == "・") pushCandidate("/");
+                else if (activeSeg.yomi == "〜") pushCandidate("~");
+                return;
+            }
+        }
+
+        // 4. ASCII トークン専用候補
+        bool isPureAscii = !activeSeg.yomi.empty();
+        for (unsigned char c : activeSeg.yomi) {
+            if (c >= 0x80) {
+                isPureAscii = false;
+                break;
+            }
+        }
+        if (isPureAscii) {
+            pushCandidate(activeSeg.yomi);
+            pushCandidate(KanaUtils::applyFnConversion(activeSeg.yomi, activeSeg.yomi, FnKey::F9));
             return;
         }
 
-        const auto& activeSeg = currentSegments[static_cast<size_t>(focusedSegmentIndex)];
-        const bool segIsWhole = (currentSegments.size() <= 1);
-        const int segLen      = activeSeg.endChar - activeSeg.startChar;
-
-        pushCandidate(activeSeg.word, segLen, segIsWhole);
-
-        for (const auto& dw : history.getDecayExact(activeSeg.yomi)) {
-            pushCandidate(dw, segLen, segIsWhole);
-        }
-
-        const std::string suffixWord = activeSeg.suffixWord;
-        const std::string stemYomi   = activeSeg.stemYomi.empty() ? activeSeg.yomi : activeSeg.stemYomi;
-
-        if (!suffixWord.empty()) {
-            for (const auto& dw : history.getDecayExact(stemYomi)) {
-                pushCandidate(dw + suffixWord, segLen, segIsWhole);
+        // 5. N-best 上位分割パス候補（Viterbi + KenLM + Reranker）
+        if (runtime.enginesReady()) {
+            std::vector<std::string> nbestFull;
+            ViterbiEngine::rankTopCandidates(runtime, ws, activeSeg.yomi, 12, nbestFull);
+            size_t pushedNbest = 0;
+            for (const auto& c : nbestFull) {
+                pushCandidate(c);
+                if (++pushedNbest >= 8) break;
             }
-        }
 
-        const std::string subYomi = suffixWord.empty() ? activeSeg.yomi : stemYomi;
-        const bool appendSuffix   = !suffixWord.empty() && !activeSeg.stemYomi.empty();
-
-        if (!subYomi.empty()) {
-            std::vector<std::string> cands;
-            std::vector<int32_t> costs;
-            std::vector<std::vector<hp_ime::WordSegment>> segLists;
-            runtime.stage1().decodeTopN(ws.stage1(), subYomi, 8, cands, &costs, nullptr, &segLists);
-
-            std::vector<std::pair<int32_t, std::string>> scored;
-            scored.reserve(cands.size());
-            for (size_t i = 0; i < cands.size(); ++i) {
-                const int32_t c = (i < costs.size()) ? costs[i] : 0;
-                scored.push_back({c, cands[i]});
-            }
-            std::sort(scored.begin(), scored.end(),
-                      [](const auto& a, const auto& b) { return a.first < b.first; });
-
-            for (const auto& p : scored) {
-                std::string cand = p.second;
-                if (appendSuffix) {
-                    if (cand.size() < suffixWord.size() ||
-                        cand.compare(cand.size() - suffixWord.size(), suffixWord.size(), suffixWord) != 0) {
-                        cand += suffixWord;
+            if (!suffixWord.empty() && stemYomi != activeSeg.yomi) {
+                std::vector<std::string> nbestStem;
+                ViterbiEngine::rankTopCandidates(runtime, ws, stemYomi, 8, nbestStem);
+                for (std::string c : nbestStem) {
+                    if (c.size() < suffixWord.size() ||
+                        c.compare(c.size() - suffixWord.size(), suffixWord.size(), suffixWord) != 0) {
+                        c += suffixWord;
                     }
+                    pushCandidate(c);
                 }
-                pushCandidate(cand, segLen, segIsWhole);
+            }
+
+            // 6. 単漢字・単一単語変換時の「辞書大放出（Exact Trie Full-Dump）」特別枠
+            //    連文節変換時は発動させずレイテンシを維持する。
+            if (currentSegments.size() == 1 && segLen >= 1 && segLen <= 6) {
+                std::vector<hp_ime::ExactTokenEntry> exactEntries;
+                runtime.stage1().exactLookupTokens(activeSeg.yomi, kExactFullDumpLimit, exactEntries);
+                for (const auto& entry : exactEntries) {
+                    pushCandidate(entry.surface);
+                }
             }
         }
 
-        pushCandidate(activeSeg.yomi, segLen, segIsWhole);
-        pushCandidate(KanaUtils::applyFnConversion(activeSeg.yomi, "", FnKey::F7), segLen, segIsWhole);
-
-        if (!segmentEdited && currentSegments.size() > 1) {
-            pushCandidate(KanaUtils::applyFnConversion(currentPreedit, rawInput, FnKey::F7), totalChars, true);
-            pushCandidate(currentPreedit, totalChars, true);
-        }
+        // 7. ひらがな・カタカナ表記フォールバック
+        pushCandidate(activeSeg.yomi);
+        pushCandidate(KanaUtils::applyFnConversion(activeSeg.yomi, "", FnKey::F7));
     }
 };
 

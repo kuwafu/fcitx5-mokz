@@ -38,6 +38,10 @@ struct SessionOutput {
     std::string                 committedText;
     std::vector<PreeditSegment> preeditSegments;
     CandidateState              candidates;
+
+    int  charPos           = 0;
+    int  preeditCursorByte = 0;
+    bool tempAsciiMode     = false;
 };
 
 } // namespace mokz

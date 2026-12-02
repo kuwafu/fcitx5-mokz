@@ -9,6 +9,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace mokz {
@@ -42,19 +43,26 @@ public:
 
     bool hasComposition() const noexcept;
     ImeMode mode() const noexcept { return currentMode_; }
+    int charPos() const noexcept { return charPos_; }
+    bool tempAsciiMode() const noexcept { return tempAsciiMode_; }
     SessionOutput snapshot(bool consumed = false, std::string committedText = {}) const;
 
 private:
     std::string makeDisplayedTextForCommit() const;
+    std::string makeInputtingDisplayText() const;
     bool isCurrentSelectionWhole() const noexcept;
+    int findSegmentIndexForCharPos(int pos) const noexcept;
+    void flushPendingAtCursor();
+    void insertConfirmedAtCursor(std::string_view s);
+    void updateTempAsciiAfterErase();
     void updateInputtingSuggestions();
     void syncForcedBoundaries();
+    void reconvertInStage2();
     void resegmentFromFocused(int chosenCharLen, const std::string& chosenWord);
     void buildSegmentCandidateList();
     void cancelConversionToInputting();
     void resetInternal();
     void insertShiftUppercase(char c);
-    void backspaceInConversion();
     void startViterbiConversion();
     std::string commitStage1Selection();
     std::string commitCurrentSelection();
@@ -66,6 +74,9 @@ private:
 
     bool segmentEdited_       = false;
     bool showCandidatePopup_  = false;
+    bool tempAsciiMode_       = false;
+    bool stage1FromPending_   = false;
+    int  charPos_             = 0;
     int  selectedIndex_       = 0;
     int  focusedSegmentIndex_ = 0;
 

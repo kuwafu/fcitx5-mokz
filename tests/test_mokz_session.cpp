@@ -3,8 +3,17 @@
 #include "mokz/engine_runtime.hpp"
 #include "mokz/platform/storage_paths.hpp"
 #include "mokz/session/mokz_session.hpp"
+#include <dict_format.hpp>
+#include <kenlm4_format.hpp>
+#include <reranker_format.hpp>
+#include <marisa.h>
+#include <algorithm>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <string>
+#include <unordered_set>
+#include <vector>
 
 namespace {
 
@@ -20,6 +29,237 @@ std::string joinPreedit(const mokz::SessionOutput& out) {
     std::string s;
     for (const auto& seg : out.preeditSegments) s += seg.text;
     return s;
+}
+
+bool hasNoDuplicates(const std::vector<std::string>& items) {
+    std::unordered_set<std::string> seen;
+    for (const auto& item : items) {
+        if (!seen.insert(item).second) return false;
+    }
+    return true;
+}
+
+bool buildRichSyntheticModels(const std::filesystem::path& dir) {
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+
+    struct Entry {
+        std::string yomi;
+        std::string surface;
+        uint16_t lid;
+        uint16_t rid;
+        int16_t cost;
+    };
+
+    std::vector<Entry> entries = {
+        // 連文節・基本語
+        {"きょう", "今日", 1, 1, 100},
+        {"きょう", "京", 1, 1, 600},
+        {"は", "は", 2, 2, 50},
+        {"いい", "良い", 3, 3, 120},
+        {"てんき", "天気", 1, 1, 110},
+        {"です", "です", 4, 4, 60},
+        {"の", "の", 2, 2, 50},
+        {"かんじ", "漢字", 1, 1, 100},
+        {"かんじ", "感じ", 1, 1, 200},
+        {"かんじ", "幹事", 1, 1, 300},
+        // さきか？ -> 先か / あるな。 -> あるな。 / じゃな。 -> じゃな。
+        {"さき", "先", 1, 1, 120},
+        {"さき", "咲き", 3, 3, 400},
+        {"さき", "崎", 1, 1, 500},
+        {"さきか", "サキカ", 1, 1, 9800},
+        {"さきか", "先夏", 1, 1, 9500},
+        {"か", "か", 2, 2, 80},
+        {"ある", "ある", 3, 3, 100},
+        {"ある", "有る", 3, 3, 350},
+        {"あるな", "アルナ", 1, 1, 9800},
+        {"な", "な", 2, 2, 80},
+        {"じゃ", "じゃ", 4, 4, 100},
+        {"じゃ", "邪", 1, 1, 600},
+        {"じゃな", "ジャナ", 1, 1, 9800},
+        {"？", "？", 7, 7, 50},
+        {"。", "。", 7, 7, 50},
+    };
+
+    // 1文字目子音 'k' 予測テスト用に 55 語を追加（か・き・く・け・こ）
+    const std::vector<std::pair<std::string, std::string>> kWords = {
+        {"かさ", "傘"}, {"かいしゃ", "会社"}, {"かいぎ", "会議"}, {"かくにん", "確認"},
+        {"かぞく", "家族"}, {"かばん", "鞄"}, {"かみ", "紙"}, {"からい", "辛い"},
+        {"かわ", "川"}, {"かんがえ", "考え"}, {"かんきょう", "環境"}, {"かんたん", "簡単"},
+        {"きかい", "機会"}, {"きせつ", "季節"}, {"きぶん", "気分"}, {"きぼう", "希望"},
+        {"きまり", "決まり"}, {"きもち", "気持ち"}, {"きゃく", "客"}, {"きゅう", "急"},
+        {"きょうかい", "教会"}, {"きょうしつ", "教室"}, {"きょく", "曲"}, {"きれい", "綺麗"},
+        {"くうき", "空気"}, {"くすり", "薬"}, {"くだもの", "果物"}, {"くつ", "靴"},
+        {"くに", "国"}, {"くもり", "曇り"}, {"くらい", "暗い"}, {"くるま", "車"},
+        {"くろう", "苦労"}, {"くんれん", "訓練"}, {"けいかく", "計画"}, {"けいけん", "経験"},
+        {"けいたい", "携帯"}, {"けっこん", "結婚"}, {"けっか", "結果"}, {"けむり", "煙"},
+        {"けんこう", "健康"}, {"けんさく", "検索"}, {"けんしゅう", "研修"}, {"けんとう", "検討"},
+        {"こえ", "声"}, {"こころ", "心"}, {"こたえ", "答え"}, {"ことば", "言葉"},
+        {"こども", "子供"}, {"こまかい", "細かい"}, {"こめ", "米"}, {"これら", "これら"},
+        {"こんかい", "今回"}, {"こんご", "今後"}, {"こんしゅう", "今週"},
+    };
+    int kCost = 150;
+    for (const auto& [y, w] : kWords) {
+        entries.push_back({y, w, 1, 1, static_cast<int16_t>(kCost)});
+        kCost += 10;
+    }
+
+    // 単漢字・単語の辞書大放出テスト用に "こう" へ 180 件のエントリを追加（うち重複表記も含める）
+    for (int i = 0; i < 180; ++i) {
+        entries.push_back({
+            "こう",
+            "候" + std::to_string(i),
+            1, 1,
+            static_cast<int16_t>(200 + i)
+        });
+    }
+    entries.push_back({"こう", "候0", 2, 2, 999}); // 意図的重複エントリ
+
+    marisa::Keyset keyset;
+    for (const auto& e : entries) {
+        keyset.push_back(e.yomi.c_str(), e.yomi.size());
+    }
+    marisa::Trie trie;
+    trie.build(keyset);
+
+    const auto tmpMarisa = dir / "_tmp_rich.marisa";
+    trie.save(tmpMarisa.string().c_str());
+    std::vector<char> marisaBytes;
+    {
+        std::ifstream ifs(tmpMarisa, std::ios::binary | std::ios::ate);
+        if (!ifs) return false;
+        const auto sz = ifs.tellg();
+        ifs.seekg(0);
+        marisaBytes.resize(static_cast<size_t>(sz));
+        ifs.read(marisaBytes.data(), sz);
+    }
+    std::filesystem::remove(tmpMarisa, ec);
+
+    std::vector<std::vector<Entry>> byKeyId(trie.size());
+    for (const auto& e : entries) {
+        marisa::Agent agent;
+        agent.set_query(e.yomi.c_str(), e.yomi.size());
+        if (!trie.lookup(agent)) return false;
+        byKeyId[agent.key().id()].push_back(e);
+    }
+
+    std::vector<uint32_t> tokenOffsets;
+    std::vector<hp_ime::WordToken> tokens;
+    std::vector<char> stringPool;
+    tokenOffsets.reserve(trie.size() + 1);
+    for (size_t kid = 0; kid < trie.size(); ++kid) {
+        tokenOffsets.push_back(static_cast<uint32_t>(tokens.size()));
+        for (const auto& e : byKeyId[kid]) {
+            hp_ime::WordToken tok{};
+            tok.string_offset = static_cast<uint32_t>(stringPool.size());
+            tok.left_pos_id   = e.lid;
+            tok.right_pos_id  = e.rid;
+            tok.cost          = e.cost;
+            tok.flags         = 0;
+            tokens.push_back(tok);
+            stringPool.insert(stringPool.end(), e.surface.begin(), e.surface.end());
+            stringPool.push_back('\0');
+        }
+    }
+    tokenOffsets.push_back(static_cast<uint32_t>(tokens.size()));
+
+    constexpr uint32_t kPosCount = 8;
+    std::vector<int16_t> posMatrix(kPosCount * kPosCount, 100);
+
+    hp_ime::DictHeader dhdr{};
+    std::memcpy(dhdr.magic, "MYIMEDIC", 8);
+    dhdr.version            = 1;
+    dhdr.marisa_size        = static_cast<uint32_t>(marisaBytes.size());
+    dhdr.marisa_offset      = 64;
+    const uint64_t tokOffPos = hp_ime::align64(dhdr.marisa_offset + dhdr.marisa_size);
+    const uint64_t tokOffLen = tokenOffsets.size() * sizeof(uint32_t);
+    dhdr.token_table_offset = hp_ime::align64(tokOffPos + tokOffLen);
+    dhdr.token_count        = static_cast<uint32_t>(tokens.size());
+    dhdr.token_stride       = sizeof(hp_ime::WordToken);
+    dhdr.string_pool_offset = hp_ime::align64(dhdr.token_table_offset + tokens.size() * sizeof(hp_ime::WordToken));
+    dhdr.string_pool_size   = static_cast<uint32_t>(stringPool.size());
+    dhdr.pos_count          = kPosCount;
+    dhdr.pos_matrix_offset  = hp_ime::align64(dhdr.string_pool_offset + dhdr.string_pool_size);
+    const uint64_t dictSize = hp_ime::align64(dhdr.pos_matrix_offset + posMatrix.size() * sizeof(int16_t));
+
+    std::vector<char> dictBuf(static_cast<size_t>(dictSize), 0);
+    std::memcpy(dictBuf.data(), &dhdr, sizeof(dhdr));
+    std::memcpy(dictBuf.data() + dhdr.marisa_offset, marisaBytes.data(), marisaBytes.size());
+    std::memcpy(dictBuf.data() + tokOffPos, tokenOffsets.data(), tokOffLen);
+    std::memcpy(dictBuf.data() + dhdr.token_table_offset, tokens.data(), tokens.size() * sizeof(hp_ime::WordToken));
+    std::memcpy(dictBuf.data() + dhdr.string_pool_offset, stringPool.data(), stringPool.size());
+    std::memcpy(dictBuf.data() + dhdr.pos_matrix_offset, posMatrix.data(), posMatrix.size() * sizeof(int16_t));
+
+    {
+        std::ofstream ofs(dir / "dict.bin", std::ios::binary | std::ios::trunc);
+        ofs.write(dictBuf.data(), static_cast<std::streamsize>(dictBuf.size()));
+        if (!ofs) return false;
+    }
+
+    hp_ime::KenLM4Header lhdr{};
+    std::memcpy(lhdr.magic, "MYKENLM4", 8);
+    lhdr.version   = 1;
+    lhdr.max_order = 4;
+    const uint64_t tablesStart = sizeof(hp_ime::KenLM4Header) + sizeof(hp_ime::QuantCodebook);
+    for (int i = 0; i < 4; ++i) {
+        lhdr.counts[i]  = 0;
+        lhdr.offsets[i] = tablesStart;
+    }
+    hp_ime::QuantCodebook cb{};
+    {
+        std::ofstream ofs(dir / "kenlm.binary", std::ios::binary | std::ios::trunc);
+        ofs.write(reinterpret_cast<const char*>(&lhdr), sizeof(lhdr));
+        ofs.write(reinterpret_cast<const char*>(&cb), sizeof(cb));
+        if (!ofs) return false;
+    }
+
+    constexpr uint32_t kVocab = 16;
+    auto align64Sz = [](size_t v) { return (v + 63) & ~size_t(63); };
+
+    hp_ime::RerankerHeader rhdr{};
+    std::memcpy(rhdr.magic, "MYGRULM1", 8);
+    rhdr.version         = 1;
+    rhdr.vocab_size      = kVocab;
+    rhdr.embed_dim       = 64;
+    rhdr.hidden_dim      = 128;
+    rhdr.num_layers      = 2;
+    rhdr.char_map_count  = 1;
+    rhdr.char_map_offset = 64;
+    rhdr.weights_offset  = 128;
+
+    size_t off = rhdr.weights_offset;
+    auto advance = [&](size_t len) { off = align64Sz(off + len); };
+    advance(kVocab * 64);
+    advance(kVocab * sizeof(float));
+    advance(384 * 64);
+    advance(384 * sizeof(float));
+    advance(384 * sizeof(float));
+    advance(384 * 128);
+    advance(384 * sizeof(float));
+    advance(384 * sizeof(float));
+    advance(384 * 128);
+    advance(384 * sizeof(float));
+    advance(384 * sizeof(float));
+    advance(384 * 128);
+    advance(384 * sizeof(float));
+    advance(384 * sizeof(float));
+    advance(64 * 128);
+    advance(64 * sizeof(float));
+    advance(64 * sizeof(float));
+    advance(kVocab * sizeof(float));
+
+    std::vector<char> rerankBuf(off, 0);
+    std::memcpy(rerankBuf.data(), &rhdr, sizeof(rhdr));
+    hp_ime::CharMapEntry cme{0x4ECA, 4, 0};
+    std::memcpy(rerankBuf.data() + rhdr.char_map_offset, &cme, sizeof(cme));
+
+    {
+        std::ofstream ofs(dir / "reranker.bin", std::ios::binary | std::ios::trunc);
+        ofs.write(rerankBuf.data(), static_cast<std::streamsize>(rerankBuf.size()));
+        if (!ofs) return false;
+    }
+
+    return true;
 }
 
 } // namespace
@@ -133,13 +373,306 @@ MOKZ_TEST(SessionWithRealDictionaryIfAvailable) {
     EXPECT_TRUE(out.consumed);
     EXPECT_FALSE(joinPreedit(out).empty());
 
+    // 分割状態での途中文字 Backspace 編集テスト（実辞書）
+    out = session.handleKeyEvent(specialKey(mokz::KeyCode::Right));
+    EXPECT_TRUE(out.consumed);
+    out = session.handleKeyEvent(specialKey(mokz::KeyCode::BackSpace));
+    EXPECT_TRUE(out.consumed);
+    EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+    EXPECT_FALSE(joinPreedit(out).empty());
+
     // Enter で確定
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::Enter));
     EXPECT_TRUE(out.consumed);
     EXPECT_FALSE(out.committedText.empty());
     EXPECT_FALSE(out.hasComposition);
 
+    // 実辞書での「さきか？→先か」「あるな。→あるな。」「じゃな。→じゃな。」回帰テスト
+    auto checkConv = [&](const std::string& keys, const std::string& expectedPrefix) {
+        for (char c : keys) {
+            out = session.handleKeyEvent(asciiKey(c));
+            EXPECT_TRUE(out.consumed);
+        }
+        out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
+        EXPECT_TRUE(out.consumed);
+        EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+        const std::string joined = joinPreedit(out);
+        EXPECT_TRUE(joined.rfind(expectedPrefix, 0) == 0);
+        out = session.handleKeyEvent(specialKey(mokz::KeyCode::Enter));
+        EXPECT_TRUE(out.consumed);
+    };
+    checkConv("sakika?", "先か");
+    checkConv("aruna.", "あるな。");
+    checkConv("jana.", "じゃな。");
+
+    // 実辞書での 1文字目子音 'k' 予測 (40件以上) テスト
+    out = session.handleKeyEvent(asciiKey('k'));
+    EXPECT_TRUE(out.consumed);
+    EXPECT_TRUE(out.candidates.visible);
+    EXPECT_TRUE(out.candidates.items.size() >= 40);
+    EXPECT_TRUE(hasNoDuplicates(out.candidates.items));
+    out = session.reset();
+
+    // 実辞書での単漢字・単語の辞書大放出 (150〜200件) テスト
+    for (char c : std::string("kou")) {
+        out = session.handleKeyEvent(asciiKey(c));
+    }
+    out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
+    EXPECT_TRUE(out.consumed);
+    EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+    EXPECT_TRUE(out.candidates.items.size() >= 150);
+    EXPECT_TRUE(out.candidates.items.size() <= 200);
+    EXPECT_TRUE(hasNoDuplicates(out.candidates.items));
+    (void)session.reset();
+
     std::filesystem::remove_all(tmpDir, ec);
+}
+
+MOKZ_TEST(RegressionSakiKaAruNaJaNaAndPunctuationSplit) {
+    const auto synthDir = std::filesystem::temp_directory_path() / "mokz_test_synth_regression";
+    std::error_code ec;
+    std::filesystem::remove_all(synthDir, ec);
+    EXPECT_TRUE(buildRichSyntheticModels(synthDir));
+
+    mokz::EngineRuntime runtime;
+    EXPECT_TRUE(runtime.init(synthDir, synthDir / "user"));
+    mokz::MokzSession session(runtime);
+
+    // 1. さきか？ -> 先か + ？
+    for (char c : std::string("sakika?")) {
+        EXPECT_TRUE(session.handleKeyEvent(asciiKey(c)).consumed);
+    }
+    auto out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
+    EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+    EXPECT_EQ(out.preeditSegments.size(), size_t{2});
+    EXPECT_EQ(out.preeditSegments[0].text, std::string("先か"));
+    EXPECT_EQ(out.preeditSegments[1].text, std::string("？"));
+    EXPECT_TRUE(hasNoDuplicates(out.candidates.items));
+    EXPECT_EQ(out.candidates.items[0], std::string("先か"));
+    // 全文候補と単一文節候補の混在が廃止されていること（アクティブ文節候補に「先か？」が混ざらない）
+    EXPECT_TRUE(std::find(out.candidates.items.begin(), out.candidates.items.end(), "先か？") ==
+                out.candidates.items.end());
+    (void)session.handleKeyEvent(specialKey(mokz::KeyCode::Enter));
+
+    // 2. あるな。 -> あるな + 。
+    for (char c : std::string("aruna.")) {
+        EXPECT_TRUE(session.handleKeyEvent(asciiKey(c)).consumed);
+    }
+    out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
+    EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+    EXPECT_EQ(joinPreedit(out), std::string("あるな。"));
+    EXPECT_EQ(out.preeditSegments.size(), size_t{2});
+    EXPECT_EQ(out.preeditSegments[0].text, std::string("あるな"));
+    EXPECT_EQ(out.preeditSegments[1].text, std::string("。"));
+    (void)session.handleKeyEvent(specialKey(mokz::KeyCode::Enter));
+
+    // 3. じゃな。 -> じゃな + 。
+    for (char c : std::string("jana.")) {
+        EXPECT_TRUE(session.handleKeyEvent(asciiKey(c)).consumed);
+    }
+    out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
+    EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+    EXPECT_EQ(joinPreedit(out), std::string("じゃな。"));
+    EXPECT_EQ(out.preeditSegments.size(), size_t{2});
+    EXPECT_EQ(out.preeditSegments[0].text, std::string("じゃな"));
+    EXPECT_EQ(out.preeditSegments[1].text, std::string("。"));
+    (void)session.handleKeyEvent(specialKey(mokz::KeyCode::Enter));
+
+    std::filesystem::remove_all(synthDir, ec);
+}
+
+MOKZ_TEST(DeduplicationAndCharPosMidConversionBackspace) {
+    const auto synthDir = std::filesystem::temp_directory_path() / "mokz_test_synth_edit";
+    std::error_code ec;
+    std::filesystem::remove_all(synthDir, ec);
+    EXPECT_TRUE(buildRichSyntheticModels(synthDir));
+
+    mokz::EngineRuntime runtime;
+    EXPECT_TRUE(runtime.init(synthDir, synthDir / "user"));
+    runtime.history().recordCommit("かんじ", "漢字");
+
+    mokz::MokzSession session(runtime);
+
+    // 連文節 "きょうはいい" -> Space で初回からデフォルト文節分割 ("今日は" + "良い")
+    for (char c : std::string("kyouhaii")) {
+        EXPECT_TRUE(session.handleKeyEvent(asciiKey(c)).consumed);
+    }
+    auto out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
+    EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+    EXPECT_EQ(out.preeditSegments.size(), size_t{2});
+    EXPECT_EQ(out.preeditSegments[0].text, std::string("今日は"));
+    EXPECT_EQ(out.preeditSegments[0].style, mokz::PreeditStyle::Highlight);
+    EXPECT_EQ(out.preeditSegments[1].text, std::string("良い"));
+    EXPECT_EQ(out.preeditSegments[1].style, mokz::PreeditStyle::Underline);
+    EXPECT_EQ(out.charPos, 0);
+    EXPECT_EQ(out.preeditCursorByte, 0);
+    // アクティブ文節（今日は）のみが候補に入り、全文候補（今日は良い）や重複がないこと
+    EXPECT_TRUE(hasNoDuplicates(out.candidates.items));
+    EXPECT_TRUE(std::find(out.candidates.items.begin(), out.candidates.items.end(), "今日は良い") ==
+                out.candidates.items.end());
+
+    // ←/→ 1文字単位移動と文節自動追従（start <= char_pos < end）
+    out = session.handleKeyEvent(specialKey(mokz::KeyCode::Right)); // charPos=1 (今日は)
+    EXPECT_EQ(out.charPos, 1);
+    EXPECT_EQ(out.preeditSegments[0].style, mokz::PreeditStyle::Highlight);
+
+    out = session.handleKeyEvent(specialKey(mokz::KeyCode::Right)); // charPos=2 (今日は)
+    EXPECT_EQ(out.charPos, 2);
+    EXPECT_EQ(out.preeditSegments[0].style, mokz::PreeditStyle::Highlight);
+
+    out = session.handleKeyEvent(specialKey(mokz::KeyCode::Right)); // charPos=3 (今日は: 'は')
+    EXPECT_EQ(out.charPos, 3);
+    EXPECT_EQ(out.preeditSegments[0].style, mokz::PreeditStyle::Highlight);
+
+    out = session.handleKeyEvent(specialKey(mokz::KeyCode::Right)); // charPos=4 -> 文節1 "良い" へ追従
+    EXPECT_EQ(out.charPos, 4);
+    EXPECT_EQ(out.preeditSegments[0].style, mokz::PreeditStyle::Underline);
+    EXPECT_EQ(out.preeditSegments[1].style, mokz::PreeditStyle::Highlight);
+
+    // 分割状態のまま途中文字 (index 3 の 'は') を BackSpace で削除 -> 即座に再変換・再分割
+    out = session.handleKeyEvent(specialKey(mokz::KeyCode::BackSpace));
+    EXPECT_TRUE(out.consumed);
+    EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+    EXPECT_EQ(out.charPos, 3);
+    EXPECT_EQ(joinPreedit(out), std::string("今日良い"));
+    EXPECT_EQ(out.preeditSegments.size(), size_t{2});
+    EXPECT_EQ(out.preeditSegments[1].style, mokz::PreeditStyle::Highlight);
+
+    // 途中への文字挿入（'は' を再挿入）で即座に再分割・再変換
+    out = session.handleKeyEvent(asciiKey('h'));
+    EXPECT_TRUE(out.consumed);
+    out = session.handleKeyEvent(asciiKey('a'));
+    EXPECT_TRUE(out.consumed);
+    EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+    EXPECT_EQ(joinPreedit(out), std::string("今日は良い"));
+    EXPECT_EQ(out.preeditSegments.size(), size_t{2});
+
+    // Delete でカーソル位置の文字 ('い') を削除し再変換
+    out = session.handleKeyEvent(specialKey(mokz::KeyCode::Delete));
+    EXPECT_TRUE(out.consumed);
+    EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+    EXPECT_EQ(out.charPos, 4);
+
+    (void)session.reset();
+    std::filesystem::remove_all(synthDir, ec);
+}
+
+MOKZ_TEST(FirstConsonantPredictionAndExactFullDump) {
+    const auto synthDir = std::filesystem::temp_directory_path() / "mokz_test_synth_pred_dump";
+    std::error_code ec;
+    std::filesystem::remove_all(synthDir, ec);
+    EXPECT_TRUE(buildRichSyntheticModels(synthDir));
+
+    mokz::EngineRuntime runtime;
+    EXPECT_TRUE(runtime.init(synthDir, synthDir / "user"));
+    runtime.history().recordCommit("かみ", "紙学習");
+
+    mokz::MokzSession session(runtime);
+
+    // 1. 1文字目子音 'k' のみで 40 件以上（最大 50 件）の予測が返り、学習履歴が最優先されること
+    auto out = session.handleKeyEvent(asciiKey('k'));
+    EXPECT_TRUE(out.consumed);
+    EXPECT_TRUE(out.hasComposition);
+    EXPECT_TRUE(out.candidates.visible);
+    EXPECT_TRUE(out.candidates.items.size() >= 40);
+    EXPECT_TRUE(out.candidates.items.size() <= 50);
+    EXPECT_EQ(out.candidates.items[0], std::string("紙学習"));
+    EXPECT_TRUE(hasNoDuplicates(out.candidates.items));
+
+    // PageDown で多ページング移動可能
+    out = session.handleKeyEvent(specialKey(mokz::KeyCode::PageDown));
+    EXPECT_TRUE(out.consumed);
+    EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE1);
+    EXPECT_EQ(out.candidates.selectedIndex, 9);
+    (void)session.reset();
+
+    // 2. 単漢字・単一単語 "こう" 変換時の辞書大放出 (150〜200件, 重複なし)
+    for (char c : std::string("kou")) {
+        EXPECT_TRUE(session.handleKeyEvent(asciiKey(c)).consumed);
+    }
+    out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
+    EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+    EXPECT_EQ(out.preeditSegments.size(), size_t{1});
+    EXPECT_TRUE(out.candidates.items.size() >= 150);
+    EXPECT_TRUE(out.candidates.items.size() <= 200);
+    EXPECT_TRUE(hasNoDuplicates(out.candidates.items));
+    (void)session.reset();
+
+    // 3. 連文節変換時 ("きょうはこう") は辞書大放出を発動させずコンパクトに抑えること
+    for (char c : std::string("kyouhakou")) {
+        EXPECT_TRUE(session.handleKeyEvent(asciiKey(c)).consumed);
+    }
+    out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
+    EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+    EXPECT_TRUE(out.preeditSegments.size() >= 2);
+    // "こう" 文節へ移動
+    for (int i = 0; i < 4; ++i) {
+        out = session.handleKeyEvent(specialKey(mokz::KeyCode::Right));
+    }
+    EXPECT_TRUE(out.candidates.items.size() < 50);
+    EXPECT_TRUE(hasNoDuplicates(out.candidates.items));
+    (void)session.reset();
+
+    std::filesystem::remove_all(synthDir, ec);
+}
+
+MOKZ_TEST(ShiftUppercaseTempAsciiAndMixedPreeditConversion) {
+    const auto synthDir = std::filesystem::temp_directory_path() / "mokz_test_synth_ascii";
+    std::error_code ec;
+    std::filesystem::remove_all(synthDir, ec);
+    EXPECT_TRUE(buildRichSyntheticModels(synthDir));
+
+    mokz::EngineRuntime runtime;
+    EXPECT_TRUE(runtime.init(synthDir, synthDir / "user"));
+    mokz::MokzSession session(runtime);
+
+    // Shift+G, i, t, Shift+H, u, b -> キャメルケース連結で "GitHub" (ローマ字化されない)
+    auto out = session.handleKeyEvent(asciiKey('G', mokz::KeyMod_Shift));
+    EXPECT_TRUE(out.consumed);
+    EXPECT_TRUE(out.tempAsciiMode);
+    for (char c : std::string("it")) {
+        out = session.handleKeyEvent(asciiKey(c));
+    }
+    out = session.handleKeyEvent(asciiKey('H', mokz::KeyMod_Shift));
+    EXPECT_TRUE(out.tempAsciiMode);
+    for (char c : std::string("ub")) {
+        out = session.handleKeyEvent(asciiKey(c));
+    }
+    EXPECT_EQ(joinPreedit(out), std::string("GitHub"));
+    EXPECT_TRUE(out.tempAsciiMode);
+
+    // 明示的区切り (Right 移動) で一時英数モード終了し、続けて日本語を入力
+    out = session.handleKeyEvent(specialKey(mokz::KeyCode::Right));
+    EXPECT_FALSE(out.tempAsciiMode);
+    for (char c : std::string("nokyouha")) {
+        out = session.handleKeyEvent(asciiKey(c));
+    }
+    EXPECT_EQ(joinPreedit(out), std::string("GitHubのきょうは"));
+
+    // 変換すると ASCII 区間 "GitHub" はそのまま保持され、後続のひらがな区間のみ変換される
+    out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
+    EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+    EXPECT_TRUE(out.preeditSegments.size() >= 2);
+    EXPECT_EQ(out.preeditSegments[0].text, std::string("GitHub"));
+    EXPECT_EQ(joinPreedit(out), std::string("GitHubの今日は"));
+    (void)session.reset();
+
+    // 記号での区切り (',' -> '、') と BackSpace での一時英数維持確認
+    out = session.handleKeyEvent(asciiKey('W', mokz::KeyMod_Shift));
+    out = session.handleKeyEvent(asciiKey('i'));
+    out = session.handleKeyEvent(asciiKey('x'));
+    out = session.handleKeyEvent(specialKey(mokz::KeyCode::BackSpace));
+    EXPECT_TRUE(out.tempAsciiMode);
+    for (char c : std::string("ndows11")) {
+        out = session.handleKeyEvent(asciiKey(c));
+    }
+    EXPECT_EQ(joinPreedit(out), std::string("Windows11"));
+    out = session.handleKeyEvent(asciiKey(','));
+    EXPECT_FALSE(out.tempAsciiMode);
+    EXPECT_EQ(joinPreedit(out), std::string("Windows11、"));
+    (void)session.reset();
+
+    std::filesystem::remove_all(synthDir, ec);
 }
 
 MOKZ_TEST(WouldConsumeMatchesHandleKeyEventAndExternalWorkspace) {
@@ -209,6 +742,36 @@ MOKZ_TEST(WouldConsumeMatchesHandleKeyEventAndExternalWorkspace) {
     // 4. CONVERT_STAGE2 (F7)
     verifyState({asciiKey('t'), asciiKey('e'), asciiKey('s'), asciiKey('u'),
                  asciiKey('t'), asciiKey('o'), specialKey(mokz::KeyCode::F7)});
+    // 5. tempAsciiMode (Shift+G -> i -> t)
+    verifyState({asciiKey('G', mokz::KeyMod_Shift), asciiKey('i'), asciiKey('t')});
+
+    // 6. 合成モデル上の CONVERT_STAGE2 (Space 連文節変換状態)
+    const auto synthDir = std::filesystem::temp_directory_path() / "mokz_test_would_consume_synth";
+    std::filesystem::remove_all(synthDir, ec);
+    EXPECT_TRUE(buildRichSyntheticModels(synthDir));
+    {
+        mokz::EngineRuntime synthRt;
+        EXPECT_TRUE(synthRt.init(synthDir, synthDir / "user"));
+        mokz::EngineWorkspace sharedWs;
+        const std::vector<mokz::KeyEvent> setup = {
+            asciiKey('k'), asciiKey('y'), asciiKey('o'), asciiKey('u'),
+            asciiKey('h'), asciiKey('a'), asciiKey('i'), asciiKey('i'),
+            specialKey(mokz::KeyCode::Space)
+        };
+        for (const auto& probe : probeKeys) {
+            mokz::MokzSession s(synthRt, sharedWs);
+            for (const auto& ev : setup) (void)s.handleKeyEvent(ev);
+            const auto beforeSnap = s.snapshot(false);
+            const bool predicted  = s.wouldConsume(probe);
+            const auto afterCheck = s.snapshot(false);
+            EXPECT_EQ(beforeSnap.mode, afterCheck.mode);
+            EXPECT_EQ(beforeSnap.charPos, afterCheck.charPos);
+            EXPECT_EQ(joinPreedit(beforeSnap), joinPreedit(afterCheck));
+            const auto actual = s.handleKeyEvent(probe);
+            EXPECT_EQ(predicted, actual.consumed);
+        }
+    }
+    std::filesystem::remove_all(synthDir, ec);
 
     std::filesystem::remove_all(tmpDir, ec);
 }
