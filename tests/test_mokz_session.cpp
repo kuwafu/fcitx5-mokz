@@ -77,6 +77,12 @@ bool buildRichSyntheticModels(const std::filesystem::path& dir) {
         {"じゃ", "じゃ", 4, 4, 100},
         {"じゃ", "邪", 1, 1, 600},
         {"じゃな", "ジャナ", 1, 1, 9800},
+        {"あっしりあ", "アッシリア", 1, 1, 100},
+        {"あっしりあ", "あっしりあ", 1, 1, 500},
+        {"あっ", "あっ", 1, 1, 120},
+        {"しり", "知り", 3, 3, 120},
+        {"って", "って", 2, 2, 60},
+        {"どこだっけ", "どこだっけ", 1, 1, 120},
         {"？", "？", 7, 7, 50},
         {"。", "。", 7, 7, 50},
     };
@@ -287,14 +293,12 @@ MOKZ_TEST(SessionInputtingAndFnAndTabFlow) {
     EXPECT_FALSE(out.candidates.items.empty());
     EXPECT_EQ(out.candidates.items[0], std::string("日本語"));
 
-    // 2. 1回目の Tab -> 自動文節区切り（CONVERT_STAGE2）-> キャレット末尾固定＆左端文節選択 -> Enter で確定
+    // 2. Tab -> 予測候補選択（CONVERT_STAGE1：自動文節変換には移行しない）-> Enter で確定
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::Tab));
     EXPECT_TRUE(out.consumed);
-    EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+    EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE1);
     EXPECT_EQ(joinPreedit(out), std::string("日本語"));
-    EXPECT_EQ(out.activeSegmentIndex, 0);
-    EXPECT_EQ(out.charPos, 4);
-    EXPECT_EQ(out.preeditCursorByte, static_cast<int>(std::string("日本語").size()));
+    EXPECT_EQ(out.candidates.selectedIndex, 0);
 
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::Enter));
     EXPECT_TRUE(out.consumed);
@@ -376,12 +380,12 @@ MOKZ_TEST(SessionWithRealDictionaryIfAvailable) {
     EXPECT_TRUE(out.consumed);
     EXPECT_FALSE(joinPreedit(out).empty());
 
-    // 分割状態での途中文字 Backspace 編集テスト（実辞書）
+    // 変換状態での確定前 Backspace -> 強制再変換せず INPUTTING（ひらがな＋予測）へ戻る（実辞書）
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::Right));
     EXPECT_TRUE(out.consumed);
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::BackSpace));
     EXPECT_TRUE(out.consumed);
-    EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+    EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
     EXPECT_FALSE(joinPreedit(out).empty());
 
     // Enter で確定
@@ -568,45 +572,59 @@ MOKZ_TEST(CaretSegmentSeparationSpaceAndTabAndRightEndEdit) {
     EXPECT_EQ(out.charPos, 9);
     EXPECT_EQ(out.preeditCursorByte, static_cast<int>(joinPreedit(out).size()));
 
-    // 4. 変換状態（activeSegmentIndex == 0）のまま新文字を入力 -> 左端ではなく一番右（末尾）へ追記＆再変換
+    // 4. 変換状態（CONVERT_STAGE2）から確定せず新文字を入力 ->
+    //    強制再変換せず INPUTTING（ひらがな表示＋予測更新）へ戻り、末尾へ追記されること
     out = session.handleKeyEvent(asciiKey('d'));
     EXPECT_TRUE(out.consumed);
-    EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
-    EXPECT_EQ(joinPreedit(out), std::string("今日は良い天気d"));
-    EXPECT_EQ(out.activeSegmentIndex, 0);
+    EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
+    EXPECT_TRUE(out.committedText.empty());
+    EXPECT_EQ(joinPreedit(out), std::string("きょうはいいてんきd"));
     EXPECT_EQ(out.charPos, 10);
     EXPECT_EQ(out.preeditCursorByte, static_cast<int>(joinPreedit(out).size()));
 
     for (char c : std::string("esu")) {
         out = session.handleKeyEvent(asciiKey(c));
         EXPECT_TRUE(out.consumed);
+        EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
+        EXPECT_TRUE(out.committedText.empty());
     }
-    EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
-    EXPECT_EQ(joinPreedit(out), std::string("今日は良い天気です"));
-    EXPECT_EQ(out.activeSegmentIndex, 0);
+    EXPECT_EQ(joinPreedit(out), std::string("きょうはいいてんきです"));
     EXPECT_EQ(out.charPos, 11); // "きょうはいいてんきです" = 11文字
-    EXPECT_EQ(out.preeditCursorByte, static_cast<int>(joinPreedit(out).size()));
+    EXPECT_TRUE(out.candidates.visible);
 
-    // 5. 変換状態の BackSpace -> 左端ではなく末尾の文字（'す', 'で'）を削除して再変換・再分割
+    // 5. Space で変換開始 -> 確定前 BackSpace で強制再変換せず INPUTTING（ひらがな＋予測）へ戻ること
+    out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
+    EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+    EXPECT_EQ(out.candidates.selectedIndex, 0);
+    EXPECT_EQ(joinPreedit(out), std::string("今日は良い天気です"));
+
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::BackSpace));
     EXPECT_TRUE(out.consumed);
-    EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+    EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
+    EXPECT_EQ(joinPreedit(out), std::string("きょうはいいてんきで"));
     EXPECT_EQ(out.charPos, 10);
     EXPECT_EQ(out.preeditCursorByte, static_cast<int>(joinPreedit(out).size()));
-    out = session.handleKeyEvent(specialKey(mokz::KeyCode::BackSpace));
-    EXPECT_TRUE(out.consumed);
-    EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
-    EXPECT_EQ(out.charPos, 9);
-    EXPECT_EQ(joinPreedit(out), std::string("今日は良い天気"));
-    EXPECT_EQ(out.preeditCursorByte, static_cast<int>(joinPreedit(out).size()));
+    EXPECT_TRUE(out.candidates.visible);
     (void)session.reset();
 
-    // 6. 1回目の Tab でも自動文節区切りイベント（CONVERT_STAGE2）が発生し、
-    //    縦棒キャレット末尾固定＋左端（文節0）選択開始となること
+    // 6. Tab / ↓ は予測候補選択（CONVERT_STAGE1）のみ行い、1回目の Space のみが自動文節変換を開始すること
     for (char c : std::string("kyouhaii")) {
         EXPECT_TRUE(session.handleKeyEvent(asciiKey(c)).consumed);
     }
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::Tab));
+    EXPECT_TRUE(out.consumed);
+    EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE1);
+    EXPECT_EQ(out.candidates.selectedIndex, 0);
+    // 2回目の Tab で予測リスト内を移動（CONVERT_STAGE2 には移行しない）
+    out = session.handleKeyEvent(specialKey(mokz::KeyCode::Tab));
+    EXPECT_TRUE(out.consumed);
+    EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE1);
+    if (out.candidates.items.size() > 1) {
+        EXPECT_EQ(out.candidates.selectedIndex, 1);
+    }
+
+    // Space を押して初めて自動文節区切り変換（CONVERT_STAGE2）へ移行し、候補インデックスは 0 にリセット
+    out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
     EXPECT_TRUE(out.consumed);
     EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
     EXPECT_EQ(out.preeditSegments.size(), size_t{2});
@@ -615,15 +633,77 @@ MOKZ_TEST(CaretSegmentSeparationSpaceAndTabAndRightEndEdit) {
     EXPECT_EQ(out.preeditSegments[1].text, std::string("良い"));
     EXPECT_EQ(out.preeditSegments[1].style, mokz::PreeditStyle::Underline);
     EXPECT_EQ(out.activeSegmentIndex, 0);
+    EXPECT_EQ(out.candidates.selectedIndex, 0);
     EXPECT_EQ(out.charPos, 6); // "きょうはいい" = 6文字（末尾）
     EXPECT_EQ(out.preeditCursorByte, static_cast<int>(joinPreedit(out).size()));
 
-    // Tab 後の → 1回で文節1へ移動（キャレットは末尾のまま）
+    // Space 後の → 1回で文節1へ移動（キャレットは末尾のまま）
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::Right));
     EXPECT_EQ(out.activeSegmentIndex, 1);
     EXPECT_EQ(out.preeditSegments[1].style, mokz::PreeditStyle::Highlight);
     EXPECT_EQ(out.charPos, 6);
     EXPECT_EQ(out.preeditCursorByte, static_cast<int>(joinPreedit(out).size()));
+
+    (void)session.reset();
+
+    // 7. Issue #3 回帰:
+    //    (a) 「あっしりあ」で予測候補を選択（Tab / ↓ でインデックスを進めた状態）後、
+    //        確定せず「ってどこだっけ？」を追加入力 -> INPUTTING（ひらがな維持）へ復帰し、
+    //        その後の Space で先頭文節が必ず index 0（1番目の最良候補「アッシリア」）から開始すること
+    for (char c : std::string("asshiria")) {
+        EXPECT_TRUE(session.handleKeyEvent(asciiKey(c)).consumed);
+    }
+    out = session.handleKeyEvent(specialKey(mokz::KeyCode::Down));
+    EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE1);
+    EXPECT_TRUE(out.candidates.selectedIndex >= 1);
+
+    for (char c : std::string("ttedokodakke?")) {
+        out = session.handleKeyEvent(asciiKey(c));
+        EXPECT_TRUE(out.consumed);
+        EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
+        EXPECT_TRUE(out.committedText.empty());
+    }
+    EXPECT_EQ(joinPreedit(out), std::string("あっしりあってどこだっけ？"));
+
+    out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
+    EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+    EXPECT_EQ(out.activeSegmentIndex, 0);
+    EXPECT_EQ(out.candidates.selectedIndex, 0);
+    EXPECT_FALSE(out.preeditSegments.empty());
+    EXPECT_EQ(out.preeditSegments[0].text, std::string("アッシリア"));
+    EXPECT_FALSE(out.candidates.items.empty());
+    EXPECT_EQ(out.candidates.items[0], std::string("アッシリア"));
+    EXPECT_EQ(out.preeditSegments[0].style, mokz::PreeditStyle::Highlight);
+    EXPECT_EQ(out.preeditCursorByte, static_cast<int>(joinPreedit(out).size()));
+    (void)session.reset();
+
+    //    (b) 「アッシリア」選択状態（CONVERT_STAGE2 / CONVERT_STAGE1）で確定前 BackSpace ->
+    //        強制再変換（「あっ｜知り」等）されず、INPUTTING の「あっしり」へ戻ること
+    for (char c : std::string("asshiria")) {
+        EXPECT_TRUE(session.handleKeyEvent(asciiKey(c)).consumed);
+    }
+    out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
+    EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+    EXPECT_EQ(joinPreedit(out), std::string("アッシリア"));
+
+    out = session.handleKeyEvent(specialKey(mokz::KeyCode::BackSpace));
+    EXPECT_TRUE(out.consumed);
+    EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
+    EXPECT_EQ(joinPreedit(out), std::string("あっしり"));
+    EXPECT_EQ(out.charPos, 4);
+    EXPECT_EQ(out.candidates.selectedIndex, 0);
+    (void)session.reset();
+
+    for (char c : std::string("asshiria")) {
+        EXPECT_TRUE(session.handleKeyEvent(asciiKey(c)).consumed);
+    }
+    out = session.handleKeyEvent(specialKey(mokz::KeyCode::Tab));
+    EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE1);
+    out = session.handleKeyEvent(specialKey(mokz::KeyCode::BackSpace));
+    EXPECT_TRUE(out.consumed);
+    EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
+    EXPECT_EQ(joinPreedit(out), std::string("あっしり"));
+    EXPECT_EQ(out.charPos, 4);
 
     (void)session.reset();
     std::filesystem::remove_all(synthDir, ec);
@@ -808,12 +888,11 @@ MOKZ_TEST(WouldConsumeMatchesHandleKeyEventAndExternalWorkspace) {
     // 2. 候補ありの INPUTTING ("にほんご")
     verifyState({asciiKey('n'), asciiKey('i'), asciiKey('h'), asciiKey('o'),
                  asciiKey('n'), asciiKey('g'), asciiKey('o')});
-    // 3. CONVERT_STAGE1 (Down サジェスト選択)
-    verifyState({asciiKey('n'), asciiKey('i'), asciiKey('h'), asciiKey('o'),
-                 asciiKey('n'), asciiKey('g'), asciiKey('o'), specialKey(mokz::KeyCode::Down)});
-    // 3b. CONVERT_STAGE2 (Tab 自動文節区切り)
+    // 3. CONVERT_STAGE1 (Tab / Down 予測選択)
     verifyState({asciiKey('n'), asciiKey('i'), asciiKey('h'), asciiKey('o'),
                  asciiKey('n'), asciiKey('g'), asciiKey('o'), specialKey(mokz::KeyCode::Tab)});
+    verifyState({asciiKey('n'), asciiKey('i'), asciiKey('h'), asciiKey('o'),
+                 asciiKey('n'), asciiKey('g'), asciiKey('o'), specialKey(mokz::KeyCode::Down)});
     // 4. CONVERT_STAGE2 (F7)
     verifyState({asciiKey('t'), asciiKey('e'), asciiKey('s'), asciiKey('u'),
                  asciiKey('t'), asciiKey('o'), specialKey(mokz::KeyCode::F7)});

@@ -22,12 +22,13 @@ inline const std::set<int>& emptyIntSet() {
 }
 
 struct ViterbiSegment {
-    int         startChar = 0;
-    int         endChar   = 0;
+    int         startChar      = 0;
+    int         endChar        = 0;
     std::string word;
     std::string yomi;
     std::string stemYomi;
     std::string suffixWord;
+    int         candidateIndex = 0;
 };
 
 class ViterbiEngine {

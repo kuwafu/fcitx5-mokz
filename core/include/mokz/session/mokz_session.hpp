@@ -62,6 +62,7 @@ private:
     void reconvertInStage2();
     void resegmentFromFocused(int chosenCharLen, const std::string& chosenWord);
     void buildSegmentCandidateList();
+    void exitConversionForEditing();
     void cancelConversionToInputting();
     void resetInternal();
     void insertShiftUppercase(char c);
