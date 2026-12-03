@@ -566,22 +566,13 @@ void CTextService::syncServerImeOpenState(bool open, ITfContext* pic) {
 }
 
 void CTextService::applyExternalImeOpenChange(bool open, bool fromOpenClose) {
+    (void)fromOpenClose;
     // 外部からの Open/Close 変更（言語バークリック等）でも EndComposition は絶対に呼ばず、
-    // コンポジションを維持したまま imeOpen・コンパートメント・タスクバーアイコン・サーバーを同期する。
+    // コンポジションを維持したままサーバー・コンパートメント・タスクバーアイコンを同期する。
     mirror_.imeOpen = open;
-    if (fromOpenClose) {
-        syncConversionModeCompartment(open);
-    } else if (threadMgr_) {
-        ComPtr<ITfCompartmentMgr> compMgr;
-        if (SUCCEEDED(threadMgr_.queryInterface(IID_ITfCompartmentMgr, compMgr)) && compMgr) {
-            const bool prevSyncing = syncingCompartments_;
-            syncingCompartments_   = true;
-            setCompartmentDword(compMgr.get(), clientId_, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, open ? 1 : 0);
-            syncingCompartments_ = prevSyncing;
-        }
-    }
-    updateLangBar();
     syncServerImeOpenState(open, nullptr);
+    writeKeyboardOpenClose(open);
+    updateLangBar();
 }
 
 bool CTextService::readKeyboardOpenClose(bool& outOpen) const noexcept {
@@ -625,10 +616,16 @@ void CTextService::writeKeyboardOpenClose(bool open) noexcept {
     if (FAILED(threadMgr_.queryInterface(IID_ITfCompartmentMgr, compMgr)) || !compMgr) {
         return;
     }
+    const bool hasActiveComp = mirror_.hasComposition || static_cast<bool>(composition_);
+    const CompartmentSyncValues vals = computeCompartmentSyncValues(open, hasActiveComp);
+
     const bool prevSyncing = syncingCompartments_;
     syncingCompartments_   = true;
-    setCompartmentDword(compMgr.get(), clientId_, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, open ? 1 : 0);
-    syncConversionModeCompartment(open);
+    setCompartmentDword(
+        compMgr.get(), clientId_, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, vals.openCloseValue ? 1 : 0);
+    setCompartmentDword(
+        compMgr.get(), clientId_, guids::kCompartmentInputModeConversion,
+        static_cast<LONG>(vals.conversionModeValue));
     syncingCompartments_ = prevSyncing;
 }
 
@@ -966,17 +963,17 @@ ipc::RpcResult<ipc::SessionStateResponse> CTextService::sendKeyWithRecovery(
 void CTextService::setImeOpen(bool nextOpen, ITfContext* pic) {
     // コンポジションを維持したまま（EndComposition を呼ばずに）日英モードを切り替える
     mirror_.imeOpen = nextOpen;
+    syncServerImeOpenState(nextOpen, pic);
     writeKeyboardOpenClose(nextOpen);
     updateLangBar();
-    syncServerImeOpenState(nextOpen, pic);
 }
 
 void CTextService::toggleImeOpenClose(ITfContext* pic) {
     const ipc::CommitActionKind action = applyCompositionPreservingToggle(mirror_);
     const bool nextOpen                = (action == ipc::CommitActionKind::SetImeOpen);
+    syncServerImeOpenState(nextOpen, pic);
     writeKeyboardOpenClose(nextOpen);
     updateLangBar();
-    syncServerImeOpenState(nextOpen, pic);
 }
 
 void CTextService::commitOnFocusLoss(ITfContext* prevContext) {
@@ -1128,16 +1125,38 @@ STDMETHODIMP CTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
     }
 }
 
-STDMETHODIMP CTextService::OnTestKeyUp(ITfContext*, WPARAM, LPARAM, BOOL* pfEaten) {
+STDMETHODIMP CTextService::OnTestKeyUp(ITfContext* pic, WPARAM wParam, LPARAM lParam, BOOL* pfEaten) {
     if (pfEaten == nullptr) return E_INVALIDARG;
     *pfEaten = FALSE;
-    return S_OK;
+    try {
+        if (!active_ || pic == nullptr || isContextKeyboardDisabled(pic)) {
+            return S_OK;
+        }
+        const std::uint16_t vk = resolveVirtualKeyFromLParam(wParam, lParam, ::GetKeyboardLayout(0));
+        if (shouldEatKeyUp(vk)) {
+            *pfEaten = TRUE;
+        }
+        return S_OK;
+    } catch (...) {
+        return S_OK;
+    }
 }
 
-STDMETHODIMP CTextService::OnKeyUp(ITfContext*, WPARAM, LPARAM, BOOL* pfEaten) {
+STDMETHODIMP CTextService::OnKeyUp(ITfContext* pic, WPARAM wParam, LPARAM lParam, BOOL* pfEaten) {
     if (pfEaten == nullptr) return E_INVALIDARG;
     *pfEaten = FALSE;
-    return S_OK;
+    try {
+        if (!active_ || pic == nullptr || isContextKeyboardDisabled(pic)) {
+            return S_OK;
+        }
+        const std::uint16_t vk = resolveVirtualKeyFromLParam(wParam, lParam, ::GetKeyboardLayout(0));
+        if (shouldEatKeyUp(vk)) {
+            *pfEaten = TRUE;
+        }
+        return S_OK;
+    } catch (...) {
+        return S_OK;
+    }
 }
 
 STDMETHODIMP CTextService::OnPreservedKey(ITfContext* pic, REFGUID rguid, BOOL* pfEaten) {
@@ -1436,7 +1455,12 @@ HRESULT CTextService::applySnapshotInEditSession(ITfContext* pic,
     }
 
     if (!snap.hasComposition && !mirror_.hasComposition) {
-        syncStateFromCompartments(false);
+        if (!mirror_.imeOpen) {
+            // コンポジション終了後に初めて OPENCLOSE=0 へ同期し、未確定保持中の強制終了を防ぐ
+            writeKeyboardOpenClose(false);
+        } else {
+            syncStateFromCompartments(false);
+        }
     }
 
     // ステップ D: 候補ウィンドウの更新・非表示

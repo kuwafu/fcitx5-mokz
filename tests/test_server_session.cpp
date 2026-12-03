@@ -454,14 +454,51 @@ MOKZ_TEST(CompositionPreservingImeModeToggleInServer) {
         EXPECT_TRUE(resp.snapshot.hasComposition);
         EXPECT_EQ(joinPreedit(resp.snapshot), "あ");
 
-        // 確定前 BackSpace は強制確定せず INPUTTING へ戻る（1文字削除でコンポジション終了）
+        // Issue #4 回帰: 変換・予測選択中の BackSpace は表示文字列の末尾1文字を削除して即確定しコンポジションを終了する
+        // (1) 1文字（「あ」）-> Space -> BackSpace -> 空文字確定でコンポジション終了
         EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, reqId++,
                                   KeyEventRequest{sid, KeyEvent{KeyCode::Space, kModNone, 0}}, resp));
         EXPECT_EQ(resp.snapshot.mode, ImeMode::ConvertStage2);
         EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, reqId++,
                                   KeyEventRequest{sid, KeyEvent{KeyCode::BackSpace, kModNone, 0}}, resp));
+        EXPECT_TRUE(resp.snapshot.consumed);
         EXPECT_TRUE(resp.snapshot.committedText.empty());
         EXPECT_FALSE(resp.snapshot.hasComposition);
+        EXPECT_TRUE(resp.snapshot.preedit.empty());
+
+        // (2) 複数文字（「アッシリア」）-> Space (CONVERT_STAGE2) -> BackSpace -> 「アッシリ」確定・コンポジション終了
+        for (char c : std::string("asshiria")) {
+            EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, reqId++,
+                                      KeyEventRequest{sid, KeyEvent{KeyCode::PrintableAscii, kModNone, static_cast<std::uint8_t>(c)}},
+                                      resp));
+        }
+        EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, reqId++,
+                                  KeyEventRequest{sid, KeyEvent{KeyCode::Space, kModNone, 0}}, resp));
+        EXPECT_EQ(resp.snapshot.mode, ImeMode::ConvertStage2);
+        EXPECT_EQ(joinPreedit(resp.snapshot), "アッシリア");
+        EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, reqId++,
+                                  KeyEventRequest{sid, KeyEvent{KeyCode::BackSpace, kModNone, 0}}, resp));
+        EXPECT_TRUE(resp.snapshot.consumed);
+        EXPECT_EQ(resp.snapshot.committedText, "アッシリ");
+        EXPECT_FALSE(resp.snapshot.hasComposition);
+        EXPECT_TRUE(resp.snapshot.preedit.empty());
+
+        // (3) 複数文字（「アッシリア」）-> Tab (CONVERT_STAGE1) -> BackSpace -> 「アッシリ」確定・コンポジション終了
+        for (char c : std::string("asshiria")) {
+            EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, reqId++,
+                                      KeyEventRequest{sid, KeyEvent{KeyCode::PrintableAscii, kModNone, static_cast<std::uint8_t>(c)}},
+                                      resp));
+        }
+        EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, reqId++,
+                                  KeyEventRequest{sid, KeyEvent{KeyCode::Tab, kModNone, 0}}, resp));
+        EXPECT_EQ(resp.snapshot.mode, ImeMode::ConvertStage1);
+        EXPECT_EQ(joinPreedit(resp.snapshot), "アッシリア");
+        EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, reqId++,
+                                  KeyEventRequest{sid, KeyEvent{KeyCode::BackSpace, kModNone, 0}}, resp));
+        EXPECT_TRUE(resp.snapshot.consumed);
+        EXPECT_EQ(resp.snapshot.committedText, "アッシリ");
+        EXPECT_FALSE(resp.snapshot.hasComposition);
+        EXPECT_TRUE(resp.snapshot.preedit.empty());
 
         disp.onConnectionClosed(1);
     }

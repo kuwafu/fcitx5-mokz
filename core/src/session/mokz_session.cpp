@@ -407,20 +407,6 @@ void MokzSession::buildSegmentCandidateList() {
     showCandidatePopup_ = !currentSegmentCandidates_.empty();
 }
 
-void MokzSession::exitConversionForEditing() {
-    currentSegments_.clear();
-    currentSegmentCandidates_.clear();
-    currentCandidateIsWhole_.clear();
-    candidateCharLengths_.clear();
-    forcedBoundaries_.clear();
-    focusedSegmentIndex_ = 0;
-    selectedIndex_       = 0;
-    segmentEdited_       = false;
-    stage1FromPending_   = false;
-    currentMode_         = ImeMode::INPUTTING;
-    charPos_             = static_cast<int>(KanaUtils::countUtf8Chars(currentPreedit_));
-}
-
 void MokzSession::cancelConversionToInputting() {
     currentSegments_.clear();
     currentSegmentCandidates_.clear();
@@ -879,22 +865,12 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
         }
 
         if (isBackSpace && !hasShift && !hasCtrl && !hasAlt) {
-            exitConversionForEditing();
-            if (!romajiConverter_.pending().empty()) {
-                romajiConverter_.backspace();
-                if (!rawInput_.empty()) rawInput_.pop_back();
-            } else if (charPos_ > 0) {
-                KanaUtils::eraseUtf8CharAt(currentPreedit_, charPos_ - 1);
-                --charPos_;
-                if (!rawInput_.empty()) rawInput_.pop_back();
-                updateTempAsciiAfterErase();
-            }
-            if (currentPreedit_.empty() && romajiConverter_.pending().empty()) {
-                resetInternal();
-            } else {
-                updateInputtingSuggestions();
-            }
-            return snapshot(true);
+            // 予測候補選択中の確定前 BackSpace: 表示中の選択文字列の末尾 1 文字を削除してその場で確定する
+            // （元の文字列が 1 文字のみだった場合は空文字列として確定しコンポジション終了）
+            std::string committed = makeDisplayedTextForCommit();
+            KanaUtils::popBackUtf8(committed);
+            resetInternal();
+            return snapshot(true, std::move(committed));
         }
 
         if (isSpace) {
@@ -1002,23 +978,12 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
         }
 
         if (isBackSpace && !hasShift && !hasCtrl && !hasAlt) {
-            // 確定前の BackSpace は強制再変換せず、末尾 1 文字を削除して INPUTTING（ひらがな＋予測）へ戻す
-            exitConversionForEditing();
-            if (!romajiConverter_.pending().empty()) {
-                romajiConverter_.backspace();
-                if (!rawInput_.empty()) rawInput_.pop_back();
-            } else if (charPos_ > 0) {
-                KanaUtils::eraseUtf8CharAt(currentPreedit_, charPos_ - 1);
-                --charPos_;
-                if (!rawInput_.empty()) rawInput_.pop_back();
-                updateTempAsciiAfterErase();
-            }
-            if (currentPreedit_.empty() && romajiConverter_.pending().empty()) {
-                resetInternal();
-            } else {
-                updateInputtingSuggestions();
-            }
-            return snapshot(true);
+            // 文節変換中の確定前 BackSpace: 表示中の変換文字列の末尾 1 文字を削除してその場で確定する
+            // （元の文字列が 1 文字のみだった場合は空文字列として確定しコンポジション終了）
+            std::string committed = makeDisplayedTextForCommit();
+            KanaUtils::popBackUtf8(committed);
+            resetInternal();
+            return snapshot(true, std::move(committed));
         }
 
         if (isDelete) {

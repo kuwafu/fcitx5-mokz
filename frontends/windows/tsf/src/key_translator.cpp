@@ -197,6 +197,12 @@ KeyDecision classifyKeyEvent(const LocalMirrorState& mirror,
     return KeyDecision::QueryServerTestKey;
 }
 
+bool shouldEatKeyUp(std::uint16_t vk) noexcept {
+    // JIS 106/109 キーボードの半角/全角キーは KeyDown (0xF3) と KeyUp (0xF4) で
+    // 異なる仮想キーコードが送出されるため、KeyUp も明示的に消費して漏洩を防ぐ。
+    return vk == kVkOemAuto || vk == kVkOemEnlw || vk == kVkKanji;
+}
+
 bool computeEffectiveImeOpen(bool hasOpen,
                              bool openVal,
                              bool hasConv,
@@ -215,6 +221,15 @@ bool computeEffectiveImeOpen(bool hasOpen,
         return (convVal & kConvModeNative) != 0u;
     }
     return fallbackOpen;
+}
+
+CompartmentSyncValues computeCompartmentSyncValues(bool imeOpen, bool hasComposition) noexcept {
+    CompartmentSyncValues out;
+    // コンポジション進行中は OPENCLOSE=0 を書くと Chromium/RichEdit/CUAS が
+    // コンポジションを強制終了するため、OPENCLOSE=1 を維持し INPUTMODE_CONVERSION のみ切り替える。
+    out.openCloseValue      = hasComposition ? true : imeOpen;
+    out.conversionModeValue = imeOpen ? kConvModeJapanese : kConvModeAlphanumeric;
+    return out;
 }
 
 std::uint32_t computePreeditCaretUtf16Offset(const ipc::SessionSnapshot& snap) noexcept {

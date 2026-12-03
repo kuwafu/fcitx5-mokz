@@ -65,9 +65,13 @@ inline constexpr std::uint16_t kVkDbeSbcsChar      = kVkOemAuto;
 inline constexpr std::uint16_t kVkDbeDbcsChar      = kVkOemEnlw;
 inline constexpr std::uint16_t kVkProcessKey       = 0xE5; // VK_PROCESSKEY
 
-inline constexpr std::uint32_t kConvModeNative     = 0x0001u; // TF_CONVERSIONMODE_NATIVE
-inline constexpr std::uint32_t kTfModNone          = 0x0000u;
-inline constexpr std::uint32_t kTfModAlt           = 0x0001u; // TF_MOD_ALT
+inline constexpr std::uint32_t kConvModeAlphanumeric = 0x0000u; // TF_CONVERSIONMODE_ALPHANUMERIC
+inline constexpr std::uint32_t kConvModeNative       = 0x0001u; // TF_CONVERSIONMODE_NATIVE
+inline constexpr std::uint32_t kConvModeFullShape    = 0x0008u; // TF_CONVERSIONMODE_FULLSHAPE
+inline constexpr std::uint32_t kConvModeRoman        = 0x0010u; // TF_CONVERSIONMODE_ROMAN
+inline constexpr std::uint32_t kConvModeJapanese     = kConvModeNative | kConvModeFullShape | kConvModeRoman;
+inline constexpr std::uint32_t kTfModNone            = 0x0000u;
+inline constexpr std::uint32_t kTfModAlt             = 0x0001u; // TF_MOD_ALT
 
 // DLL 側にキャッシュする最小ミラー状態（OnTestKeyDown の IPC 省略用）
 struct LocalMirrorState {
@@ -151,12 +155,29 @@ KeyDecision classifyKeyEvent(const LocalMirrorState& mirror,
                              const RawKeyInput& raw,
                              ipc::KeyEvent& outKey) noexcept;
 
+// 半角/全角キーの KeyUp (VK_OEM_AUTO / VK_OEM_ENLW / VK_KANJI) が
+// OS / ホストアプリへ漏洩しないよう消費すべきかを判定する
+bool shouldEatKeyUp(std::uint16_t vk) noexcept;
+
 // TSF コンパートメント (OPENCLOSE / INPUTMODE_CONVERSION) から有効な日本語入力 ON/OFF 状態を算出する
 bool computeEffectiveImeOpen(bool hasOpen,
                              bool openVal,
                              bool hasConv,
                              std::uint32_t convVal,
                              bool fallbackOpen) noexcept;
+
+// コンパートメントへ書き込む安全な (OPENCLOSE, INPUTMODE_CONVERSION) 値のペア。
+// コンポジション進行中（hasComposition == true）はホストアプリ／TSF による
+// コンポジション強制終了とキー遮断を防ぐため OPENCLOSE を 1 に維持し、
+// INPUTMODE_CONVERSION のみで「あ」⇔「A」を切り替える。
+struct CompartmentSyncValues {
+    bool          openCloseValue      = true;
+    std::uint32_t conversionModeValue = kConvModeJapanese;
+
+    friend bool operator==(const CompartmentSyncValues&, const CompartmentSyncValues&) = default;
+};
+
+CompartmentSyncValues computeCompartmentSyncValues(bool imeOpen, bool hasComposition) noexcept;
 
 // SessionSnapshot の preeditCursorByte から UTF-16 キャレット位置（コードユニット単位）を算出する
 std::uint32_t computePreeditCaretUtf16Offset(const ipc::SessionSnapshot& snap) noexcept;

@@ -327,4 +327,49 @@ MOKZ_TEST(CandidatePagination200Items) {
     EXPECT_EQ(p200.pageEnd, 200u);
 }
 
+MOKZ_TEST(Issue4CompositionPreservingOpenCloseAndKeyUp) {
+    // 1. コンポジション中（hasComposition == true）に英数モード（imeOpen == false）へ切り替えても、
+    //    TSF ホストによる強制 OnCompositionTerminated を防ぐため OPENCLOSE は必ず true (1) を維持し、
+    //    INPUTMODE_CONVERSION を ALPHANUMERIC (0) へ切り替えること
+    const auto compOff = computeCompartmentSyncValues(/*imeOpen=*/false, /*hasComposition=*/true);
+    EXPECT_TRUE(compOff.openCloseValue);
+    EXPECT_EQ(compOff.conversionModeValue, kConvModeAlphanumeric);
+    // 書き込んだコンパートメント値の組み合わせから computeEffectiveImeOpen が false（英数「A」）と判定すること
+    EXPECT_FALSE(computeEffectiveImeOpen(true, compOff.openCloseValue,
+                                         true, compOff.conversionModeValue, true));
+
+    // コンポジション中にかなモード（imeOpen == true）へ戻す場合: OPENCLOSE=1, CONVERSION=NATIVE|FULLSHAPE|ROMAN
+    const auto compOn = computeCompartmentSyncValues(/*imeOpen=*/true, /*hasComposition=*/true);
+    EXPECT_TRUE(compOn.openCloseValue);
+    EXPECT_EQ(compOn.conversionModeValue, kConvModeJapanese);
+    EXPECT_TRUE(computeEffectiveImeOpen(true, compOn.openCloseValue,
+                                        true, compOn.conversionModeValue, false));
+
+    // コンポジション終了後（hasComposition == false）に英数モードなら初めて OPENCLOSE=0 へ同期する
+    const auto idleOff = computeCompartmentSyncValues(/*imeOpen=*/false, /*hasComposition=*/false);
+    EXPECT_FALSE(idleOff.openCloseValue);
+    EXPECT_EQ(idleOff.conversionModeValue, kConvModeAlphanumeric);
+    EXPECT_FALSE(computeEffectiveImeOpen(true, idleOff.openCloseValue,
+                                         true, idleOff.conversionModeValue, true));
+
+    // コンポジションなしでかなモード: OPENCLOSE=1, CONVERSION=JAPANESE
+    const auto idleOn = computeCompartmentSyncValues(/*imeOpen=*/true, /*hasComposition=*/false);
+    EXPECT_TRUE(idleOn.openCloseValue);
+    EXPECT_EQ(idleOn.conversionModeValue, kConvModeJapanese);
+    EXPECT_TRUE(computeEffectiveImeOpen(true, idleOn.openCloseValue,
+                                        true, idleOn.conversionModeValue, false));
+
+    // 2. JIS 半角/全角キー（0xF3 / 0xF4 / 0x19）の KeyUp は OS/アプリへ漏らさず消費すること
+    EXPECT_TRUE(shouldEatKeyUp(kVkOemAuto));
+    EXPECT_TRUE(shouldEatKeyUp(kVkOemEnlw));
+    EXPECT_TRUE(shouldEatKeyUp(kVkKanji));
+    // 通常キーや修飾キーの KeyUp は消費しない
+    EXPECT_FALSE(shouldEatKeyUp('A'));
+    EXPECT_FALSE(shouldEatKeyUp(kVkSpace));
+    EXPECT_FALSE(shouldEatKeyUp(kVkReturn));
+    EXPECT_FALSE(shouldEatKeyUp(kVkBack));
+    EXPECT_FALSE(shouldEatKeyUp(kVkOem3));
+    EXPECT_FALSE(shouldEatKeyUp(kVkMenu));
+}
+
 MOKZ_TEST_MAIN()

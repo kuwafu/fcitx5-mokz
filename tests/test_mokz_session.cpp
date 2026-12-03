@@ -380,19 +380,15 @@ MOKZ_TEST(SessionWithRealDictionaryIfAvailable) {
     EXPECT_TRUE(out.consumed);
     EXPECT_FALSE(joinPreedit(out).empty());
 
-    // 変換状態での確定前 Backspace -> 強制再変換せず INPUTTING（ひらがな＋予測）へ戻る（実辞書）
+    // 変換状態での確定前 Backspace -> 表示中の変換結果の末尾1文字を削除して即確定しコンポジション終了（実辞書）
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::Right));
     EXPECT_TRUE(out.consumed);
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::BackSpace));
     EXPECT_TRUE(out.consumed);
     EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
-    EXPECT_FALSE(joinPreedit(out).empty());
-
-    // Enter で確定
-    out = session.handleKeyEvent(specialKey(mokz::KeyCode::Enter));
-    EXPECT_TRUE(out.consumed);
     EXPECT_FALSE(out.committedText.empty());
     EXPECT_FALSE(out.hasComposition);
+    EXPECT_TRUE(joinPreedit(out).empty());
 
     // 実辞書での「さきか？→先か」「あるな。→あるな。」「じゃな。→じゃな。」回帰テスト
     auto checkConv = [&](const std::string& keys, const std::string& expectedPrefix) {
@@ -594,7 +590,7 @@ MOKZ_TEST(CaretSegmentSeparationSpaceAndTabAndRightEndEdit) {
     EXPECT_EQ(out.charPos, 2);
     EXPECT_TRUE(out.candidates.visible);
 
-    // 5. Space で変換開始 -> 確定前 BackSpace で強制確定も強制再変換もせず INPUTTING（ひらがな＋予測）へ戻ること
+    // 5. Space で変換開始 -> 確定前 BackSpace で表示中テキストの末尾1文字を削除し即確定してコンポジション終了すること
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
     EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
     EXPECT_EQ(out.candidates.selectedIndex, 0);
@@ -603,11 +599,10 @@ MOKZ_TEST(CaretSegmentSeparationSpaceAndTabAndRightEndEdit) {
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::BackSpace));
     EXPECT_TRUE(out.consumed);
     EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
-    EXPECT_TRUE(out.committedText.empty());
-    EXPECT_EQ(joinPreedit(out), std::string("で"));
-    EXPECT_EQ(out.charPos, 1);
-    EXPECT_EQ(out.preeditCursorByte, static_cast<int>(joinPreedit(out).size()));
-    EXPECT_TRUE(out.candidates.visible);
+    EXPECT_EQ(out.committedText, std::string("で"));
+    EXPECT_FALSE(out.hasComposition);
+    EXPECT_TRUE(joinPreedit(out).empty());
+    EXPECT_FALSE(out.candidates.visible);
     (void)session.reset();
 
     // 6. Tab / ↓ は予測候補選択（CONVERT_STAGE1）のみ行い、1回目の Space のみが自動文節変換を開始すること
@@ -696,8 +691,8 @@ MOKZ_TEST(CaretSegmentSeparationSpaceAndTabAndRightEndEdit) {
     EXPECT_EQ(joinPreedit(out), std::string("A"));
     (void)session.reset();
 
-    //    (b) 「アッシリア」選択状態（CONVERT_STAGE2 / CONVERT_STAGE1）で確定前 BackSpace ->
-    //        強制確定も強制再変換（「あっ｜知り」等）もされず、INPUTTING の「あっしり」へ戻ること
+    //    (b) Issue #4 回帰: 変換状態（CONVERT_STAGE2 / CONVERT_STAGE1）での BackSpace ->
+    //        現在表示中の変換済み・選択済みテキストの末尾1文字を削除した文字列をその場で即確定し、コンポジションを終了すること
     for (char c : std::string("asshiria")) {
         EXPECT_TRUE(session.handleKeyEvent(asciiKey(c)).consumed);
     }
@@ -708,23 +703,63 @@ MOKZ_TEST(CaretSegmentSeparationSpaceAndTabAndRightEndEdit) {
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::BackSpace));
     EXPECT_TRUE(out.consumed);
     EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
-    EXPECT_TRUE(out.committedText.empty());
-    EXPECT_EQ(joinPreedit(out), std::string("あっしり"));
-    EXPECT_EQ(out.charPos, 4);
-    EXPECT_EQ(out.candidates.selectedIndex, 0);
-    (void)session.reset();
+    EXPECT_EQ(out.committedText, std::string("アッシリ"));
+    EXPECT_FALSE(out.hasComposition);
+    EXPECT_TRUE(joinPreedit(out).empty());
+    EXPECT_FALSE(out.candidates.visible);
 
     for (char c : std::string("asshiria")) {
         EXPECT_TRUE(session.handleKeyEvent(asciiKey(c)).consumed);
     }
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::Tab));
     EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE1);
+    EXPECT_EQ(joinPreedit(out), std::string("アッシリア"));
+    out = session.handleKeyEvent(specialKey(mokz::KeyCode::BackSpace));
+    EXPECT_TRUE(out.consumed);
+    EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
+    EXPECT_EQ(out.committedText, std::string("アッシリ"));
+    EXPECT_FALSE(out.hasComposition);
+    EXPECT_TRUE(joinPreedit(out).empty());
+    EXPECT_FALSE(out.candidates.visible);
+
+    // 複数文節 CONVERT_STAGE2（「今日は良い天気」）での BackSpace -> 「今日は良い天」で即確定・終了
+    for (char c : std::string("kyouhaiitenki")) {
+        EXPECT_TRUE(session.handleKeyEvent(asciiKey(c)).consumed);
+    }
+    out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
+    EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+    EXPECT_EQ(joinPreedit(out), std::string("今日は良い天気"));
+    out = session.handleKeyEvent(specialKey(mokz::KeyCode::BackSpace));
+    EXPECT_TRUE(out.consumed);
+    EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
+    EXPECT_EQ(out.committedText, std::string("今日は良い天"));
+    EXPECT_FALSE(out.hasComposition);
+    EXPECT_TRUE(joinPreedit(out).empty());
+
+    // 1文字だけの変換状態（CONVERT_STAGE2 / CONVERT_STAGE1）での BackSpace -> 空文字確定でコンポジション終了
+    EXPECT_TRUE(session.handleKeyEvent(asciiKey('a')).consumed);
+    out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
+    EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+    EXPECT_EQ(joinPreedit(out), std::string("あ"));
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::BackSpace));
     EXPECT_TRUE(out.consumed);
     EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
     EXPECT_TRUE(out.committedText.empty());
-    EXPECT_EQ(joinPreedit(out), std::string("あっしり"));
-    EXPECT_EQ(out.charPos, 4);
+    EXPECT_FALSE(out.hasComposition);
+    EXPECT_TRUE(joinPreedit(out).empty());
+
+    runtime.history().recordCommit("か", "蚊");
+    EXPECT_TRUE(session.handleKeyEvent(asciiKey('k')).consumed);
+    EXPECT_TRUE(session.handleKeyEvent(asciiKey('a')).consumed);
+    out = session.handleKeyEvent(specialKey(mokz::KeyCode::Tab));
+    EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE1);
+    EXPECT_EQ(joinPreedit(out), std::string("蚊"));
+    out = session.handleKeyEvent(specialKey(mokz::KeyCode::BackSpace));
+    EXPECT_TRUE(out.consumed);
+    EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
+    EXPECT_TRUE(out.committedText.empty());
+    EXPECT_FALSE(out.hasComposition);
+    EXPECT_TRUE(joinPreedit(out).empty());
 
     (void)session.reset();
     std::filesystem::remove_all(synthDir, ec);
