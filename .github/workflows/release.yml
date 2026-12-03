@@ -25,6 +25,9 @@ jobs:
     runs-on: ubuntu-latest
     container:
       image: ubuntu:22.04
+    defaults:
+      run:
+        shell: bash
 
     steps:
       - name: Install build & packaging dependencies
@@ -204,6 +207,9 @@ jobs:
     name: Publish GitHub Release
     needs: [build-linux, build-windows]
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
 
     steps:
       - name: Resolve release tag and version
