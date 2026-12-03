@@ -19,8 +19,8 @@ marisa-trie のソースおよび辞書・モデルバイナリ（data/）を同
 
 ## 2. ビルド ＆ インストール
 
-    tar -xzf fcitx5-mokz-v1.0.1-source.tar.gz
-    cd fcitx5-mokz-v1.0.1-source
+    tar -xzf fcitx5-mokz-v1.1.0-source.tar.gz
+    cd fcitx5-mokz-v1.1.0-source
     sudo ./build_and_install.sh
     fcitx5 -r -d
 

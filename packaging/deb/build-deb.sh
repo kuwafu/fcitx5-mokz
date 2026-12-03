@@ -2,10 +2,9 @@
 set -euo pipefail
 
 PKG_NAME="fcitx5-mokz"
-VERSION="1.0.1"
+VERSION="${VERSION:-1.1.0}"
 ARCH="amd64"
-RELEASE_URL="https://github.com/kuwafu/fcitx5-mokz/releases/download/v${VERSION}/fcitx5-mokz-v${VERSION}-x86_64.tar.gz"
-RELEASE_SHA256="b29fc0959126e2d9a16c435a9a8e5798058eaaf6086925ad3948cbd04d43dc3c"
+RELEASE_SHA256=""
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
@@ -30,6 +29,7 @@ Options:
       --data-dir <dir>     Directory containing dict.bin/kenlm.binary/reranker.bin/connection.bin
                            (used with --from-build; default: /usr/share/fcitx5/mokz)
   -o, --output <path>      Output .deb file path (default: ./${PKG_NAME}_${VERSION}_${ARCH}.deb)
+      --version <ver>      Override package version (default: ${VERSION})
   -h, --help               Show this help message
 EOF
 }
@@ -54,6 +54,10 @@ while [ $# -gt 0 ]; do
       ;;
     -o|--output)
       OUTPUT_PATH="${2:?Missing argument for $1}"
+      shift 2
+      ;;
+    --version)
+      VERSION="${2:?Missing argument for $1}"
       shift 2
       ;;
     -h|--help)
@@ -110,13 +114,16 @@ if [ "$FROM_BUILD" = true ]; then
   install -m 644 "${REPO_ROOT}/packaging/conf/inputmethod/mokz.conf" \
     "${PKG_ROOT}/usr/share/fcitx5/inputmethod/mokz.conf"
 
-  for f in dict.bin kenlm.binary reranker.bin connection.bin; do
+  for f in dict.bin kenlm.binary reranker.bin; do
     if [ ! -f "${DATA_DIR}/${f}" ]; then
       echo "エラー: データファイル ${DATA_DIR}/${f} が見つかりません。" >&2
       exit 1
     fi
     install -m 644 "${DATA_DIR}/${f}" "${PKG_ROOT}/usr/share/fcitx5/mokz/${f}"
   done
+  if [ -f "${DATA_DIR}/connection.bin" ]; then
+    install -m 644 "${DATA_DIR}/connection.bin" "${PKG_ROOT}/usr/share/fcitx5/mokz/connection.bin"
+  fi
 
   [ -f "${REPO_ROOT}/LICENSE" ] && install -m 644 "${REPO_ROOT}/LICENSE" \
     "${PKG_ROOT}/usr/share/doc/${PKG_NAME}/copyright"
@@ -140,9 +147,10 @@ else
       exit 1
     fi
     ARCHIVE_PATH="${WORK_DIR}/fcitx5-mokz-v${VERSION}-x86_64.tar.gz"
+    RELEASE_URL="https://github.com/kuwafu/fcitx5-mokz/releases/download/v${VERSION}/fcitx5-mokz-v${VERSION}-x86_64.tar.gz"
     echo "リリースアーカイブを取得しています: ${RELEASE_URL}"
     curl -fsSL -o "$ARCHIVE_PATH" "$RELEASE_URL"
-    if command -v sha256sum >/dev/null 2>&1; then
+    if [ -n "$RELEASE_SHA256" ] && command -v sha256sum >/dev/null 2>&1; then
       echo "${RELEASE_SHA256}  ${ARCHIVE_PATH}" | sha256sum -c -
     fi
   fi

@@ -1,0 +1,323 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v1.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  # 辞書・言語モデルデータ（160万語 MARISA-trie / KenLM / Neural Reranker）の不変アーカイブ
+  MODEL_ARCHIVE_URL: "https://github.com/kuwafu/fcitx5-mokz/releases/download/v1.0.1/fcitx5-mokz-v1.0.1-x86_64.tar.gz"
+  MODEL_ARCHIVE_SHA256: "b29fc0959126e2d9a16c435a9a8e5798058eaaf6086925ad3948cbd04d43dc3c"
+
+jobs:
+  build-linux:
+    name: Build Linux Release Assets (x86_64 tar.gz / source tar.gz / amd64 .deb)
+    runs-on: ubuntu-latest
+    container:
+      image: ubuntu:22.04
+
+    steps:
+      - name: Install build & packaging dependencies
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get -o Acquire::Retries=5 update
+          apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
+            build-essential \
+            cmake \
+            pkg-config \
+            libfcitx5core-dev \
+            fcitx5 \
+            curl \
+            ca-certificates \
+            tar \
+            gzip \
+            git \
+            dpkg-dev \
+            binutils
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag and version
+        id: meta
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Building Linux release assets for ${TAG} (version ${VERSION})"
+
+      - name: Fetch dictionary & language model data
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/mokz-models
+          ARCHIVE="/tmp/mokz-models/base-models.tar.gz"
+          curl -fsSL -o "$ARCHIVE" "$MODEL_ARCHIVE_URL"
+          echo "${MODEL_ARCHIVE_SHA256}  ${ARCHIVE}" | sha256sum -c -
+          tar -xzf "$ARCHIVE" -C /tmp/mokz-models
+          DATA_SRC="$(find /tmp/mokz-models -maxdepth 3 -type d -name data | head -n1)"
+          test -f "${DATA_SRC}/dict.bin"
+          test -f "${DATA_SRC}/kenlm.binary"
+          test -f "${DATA_SRC}/reranker.bin"
+          mkdir -p /tmp/mokz-data
+          cp -f "${DATA_SRC}/"* /tmp/mokz-data/
+          ls -lh /tmp/mokz-data/
+
+      - name: Build x86_64 tarball, source tarball, and amd64 .deb
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.meta.outputs.version }}"
+          chmod +x package.sh packaging/install.sh packaging/uninstall.sh packaging/build_and_install.sh packaging/deb/build-deb.sh
+
+          VERSION="${VERSION}" DATA_DIR="/tmp/mokz-data" ./package.sh
+
+          BIN_TAR="dist/fcitx5-mokz-v${VERSION}-x86_64.tar.gz"
+          SRC_TAR="dist/fcitx5-mokz-v${VERSION}-source.tar.gz"
+          DEB_PKG="dist/fcitx5-mokz_${VERSION}_amd64.deb"
+
+          test -f "$BIN_TAR"
+          test -f "$SRC_TAR"
+
+          # ソースアーカイブの内容検証（CMakeLists.txt, core, frontends/fcitx5, frontends/windows, data）
+          tar -tzf "$SRC_TAR" | grep -F "fcitx5-mokz-v${VERSION}-source/CMakeLists.txt" >/dev/null
+          tar -tzf "$SRC_TAR" | grep -F "fcitx5-mokz-v${VERSION}-source/frontends/fcitx5/CMakeLists.txt" >/dev/null
+          tar -tzf "$SRC_TAR" | grep -F "fcitx5-mokz-v${VERSION}-source/frontends/windows/ipc/CMakeLists.txt" >/dev/null
+          tar -tzf "$SRC_TAR" | grep -F "fcitx5-mokz-v${VERSION}-source/data/dict.bin" >/dev/null
+
+          # .deb パッケージ生成 & 検証
+          ./packaging/deb/build-deb.sh --version "${VERSION}" --archive "$BIN_TAR" --output "$DEB_PKG"
+          dpkg-deb --info "$DEB_PKG"
+          dpkg-deb --contents "$DEB_PKG" | grep -F "./usr/lib/x86_64-linux-gnu/fcitx5/libmokz.so" >/dev/null
+          dpkg-deb --contents "$DEB_PKG" | grep -F "./usr/share/fcitx5/mokz/dict.bin" >/dev/null
+
+          ls -lh dist/
+
+      - name: Upload Linux release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-release-assets
+          path: |
+            dist/fcitx5-mokz-v*-source.tar.gz
+            dist/fcitx5-mokz-v*-x86_64.tar.gz
+            dist/fcitx5-mokz_*_amd64.deb
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows x64 Release ZIP (TSF x64/x86 + Server)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag and version
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = if ($env:GITHUB_EVENT_NAME -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { $env:GITHUB_REF_NAME }
+          $ver = $tag -replace '^v', ''
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Building Windows release asset for $tag (version $ver)"
+
+      - name: Configure, build, and test (MSVC x64 Release)
+        shell: pwsh
+        run: |
+          cmake -B build-win64 -A x64 `
+            -DMOKZ_BUILD_CORE=ON `
+            -DMOKZ_BUILD_FCITX5=OFF `
+            -DMOKZ_BUILD_IPC=ON `
+            -DMOKZ_BUILD_WIN_SERVER=ON `
+            -DMOKZ_BUILD_WIN_CLI=ON `
+            -DMOKZ_BUILD_WIN_TSF=ON `
+            -DMOKZ_BUILD_TESTS=ON
+          cmake --build build-win64 --config Release --parallel
+          ctest --test-dir build-win64 -C Release --output-on-failure -V
+
+      - name: Configure, build, and test (MSVC x86 Release)
+        shell: pwsh
+        run: |
+          cmake -B build-win32 -A Win32 `
+            -DMOKZ_BUILD_CORE=OFF `
+            -DMOKZ_BUILD_FCITX5=OFF `
+            -DMOKZ_BUILD_IPC=ON `
+            -DMOKZ_BUILD_WIN_SERVER=OFF `
+            -DMOKZ_BUILD_WIN_CLI=ON `
+            -DMOKZ_BUILD_WIN_TSF=ON `
+            -DMOKZ_BUILD_TESTS=ON
+          cmake --build build-win32 --config Release --parallel
+          ctest --test-dir build-win32 -C Release --output-on-failure -V
+
+      - name: Fetch dictionary & language model data
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Path "temp-models" -Force | Out-Null
+          $archive = "temp-models\base-models.tar.gz"
+          Invoke-WebRequest -Uri $env:MODEL_ARCHIVE_URL -OutFile $archive
+          $hash = (Get-FileHash -Path $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -ne $env:MODEL_ARCHIVE_SHA256.ToLowerInvariant()) {
+            throw "SHA256 mismatch: expected $($env:MODEL_ARCHIVE_SHA256), got $hash"
+          }
+          tar -xzf $archive -C temp-models
+          $dataDir = Get-ChildItem -Path temp-models -Recurse -Directory -Filter "data" | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $dataDir) { throw "data directory not found in base model archive" }
+          "data_dir=$dataDir" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Get-ChildItem -LiteralPath $dataDir
+        id: models
+
+      - name: Package Windows x64 ZIP
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          & .\packaging\windows\package.ps1 `
+            -Version $ver `
+            -X64BuildDir "build-win64" `
+            -X86BuildDir "build-win32" `
+            -DataDir "${{ steps.models.outputs.data_dir }}" `
+            -OutputDir "dist"
+
+      - name: Upload Windows release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-release-assets
+          path: dist/fcitx5-mokz-v*-windows-x64.zip
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-linux, build-windows]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Resolve release tag and version
+        id: meta
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Download Linux release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-release-assets
+          path: release-assets
+
+      - name: Download Windows release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-release-assets
+          path: release-assets
+
+      - name: Verify all 4 release assets exist
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.meta.outputs.version }}"
+          ls -lh release-assets/
+          test -f "release-assets/fcitx5-mokz-v${VERSION}-windows-x64.zip"
+          test -f "release-assets/fcitx5-mokz-v${VERSION}-source.tar.gz"
+          test -f "release-assets/fcitx5-mokz-v${VERSION}-x86_64.tar.gz"
+          test -f "release-assets/fcitx5-mokz_${VERSION}_amd64.deb"
+
+      - name: Generate release notes and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          VERSION="${{ steps.meta.outputs.version }}"
+
+          cat > release-notes.md <<'EOF'
+          ### 環境別ダウンロード早見表
+
+          | 対象環境 | ダウンロードファイル | 備考 |
+          | --- | --- | --- |
+          | **Windows 10 / 11 (x64)** | `fcitx5-mokz-v__VERSION__-windows-x64.zip` | 解凍後 `install.bat` をダブルクリックで自動導入（x64/x86 TSF + 辞書同梱） |
+          | **Linux 汎用 (Fedora / Ubuntu / Arch / x86_64)** | `fcitx5-mokz-v__VERSION__-x86_64.tar.gz` | ビルド済みバイナリ + 辞書同梱（`sudo ./install.sh`） |
+          | **Ubuntu / Debian 系 (amd64)** | `fcitx5-mokz___VERSION___amd64.deb` | `sudo apt install ./fcitx5-mokz___VERSION___amd64.deb` |
+          | **Linux ソースコード版（ローカルビルド）** | `fcitx5-mokz-v__VERSION__-source.tar.gz` | marisa-trie ソース + 辞書同梱（`sudo ./build_and_install.sh`） |
+
+          ---
+
+          ### 主な変更点 (__TAG__)
+
+          * **Windows 10 / 11 (TSF) 版を新規追加**: 64bit / 32bit アプリ・Windows 11 標準アプリ対応の TSF TIP DLL（`mokz_tsf_x64.dll` / `mokz_tsf_x86.dll`）と常駐変換サーバー（`mokz_server.exe`）、ワンクリック導入 ZIP（`install.bat` / `uninstall.bat`）を同梱しました。
+          * **4層アーキテクチャ化 & 変換エンジン改修**: Linux (Fcitx5) と Windows (TSF) で共通のコアエンジン（`mokz_core`）を採用し、連文節変換・予測候補・単漢字辞書大放出・一時英数入力（`Shift + 英字`）を強化しました。
+          * **入力 UX 改善**:
+            * 1回目の `Space` で自動文節区切り変換、`Tab` / `↓` で予測候補選択移動を分離。
+            * 変換中の縦棒キャレットを末尾に維持しつつ `←` / `→` で左端から文節選択移動、`Shift + ←/→` で文節伸縮に対応。
+            * 変換・予測選択中の次文字入力による自動確定、および `BackSpace` による末尾 1 文字削除＆即確定に対応。
+            * `半角/全角` キー押下時に未確定コンポジションを保持したまま日本語（あ）⇔ 英数（A）切替に対応。
+
+          ---
+
+          ### クイックインストール
+
+          #### Windows 10 / 11 (x64)
+          Releases から `fcitx5-mokz-v__VERSION__-windows-x64.zip` をダウンロードして**すべて展開**し、ルートにある `install.bat` をダブルクリックしてください（自動で管理者昇格してインストール・登録されます）。
+          登録完了後、`Win + Space` またはタスクバーから **Mokz Japanese IME** を選択してください。
+
+          #### Linux 汎用アーカイブ（Fedora / Ubuntu / Arch 共通 / x86_64）
+          Releases から `fcitx5-mokz-v__VERSION__-x86_64.tar.gz` をダウンロードして実行します。
+
+          ```bash
+          F=$(find . ~/Downloads ~/ダウンロード -maxdepth 1 -name "fcitx5-mokz-v__VERSION__-x86_64.tar.gz" 2>/dev/null | head -n1) && \
+          tar -xzf "$F" && \
+          cd fcitx5-mokz-v__VERSION__-x86_64 && \
+          sudo ./install.sh && \
+          fcitx5 -r -d
+          ```
+
+          #### Ubuntu / Debian 系（`.deb` パッケージ）
+          Releases から `fcitx5-mokz___VERSION___amd64.deb` をダウンロードして実行します。
+
+          ```bash
+          sudo apt install ./fcitx5-mokz___VERSION___amd64.deb
+          ```
+
+          #### Arch Linux 系（`PKGBUILD`）
+          リポジトリ同梱の `PKGBUILD` からビルド・インストールできます。
+
+          ```bash
+          git clone https://github.com/kuwafu/fcitx5-mokz.git
+          cd fcitx5-mokz/packaging/arch
+          makepkg -si
+          ```
+          EOF
+          sed -i "s/__VERSION__/${VERSION}/g; s/__TAG__/${TAG}/g" release-notes.md
+
+          ASSETS=(
+            "release-assets/fcitx5-mokz-v${VERSION}-windows-x64.zip"
+            "release-assets/fcitx5-mokz-v${VERSION}-source.tar.gz"
+            "release-assets/fcitx5-mokz-v${VERSION}-x86_64.tar.gz"
+            "release-assets/fcitx5-mokz_${VERSION}_amd64.deb"
+          )
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "$TAG" --notes-file release-notes.md
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
+          else
+            gh release create "$TAG" "${ASSETS[@]}" --title "$TAG" --notes-file release-notes.md
+          fi

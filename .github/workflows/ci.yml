@@ -39,9 +39,9 @@ jobs:
             addon_dir: /usr/lib/fcitx5
 
     env:
-      RELEASE_VERSION: "1.0.1"
-      RELEASE_URL: "https://github.com/kuwafu/fcitx5-mokz/releases/download/v1.0.1/fcitx5-mokz-v1.0.1-x86_64.tar.gz"
-      RELEASE_SHA256: "b29fc0959126e2d9a16c435a9a8e5798058eaaf6086925ad3948cbd04d43dc3c"
+      PKG_VERSION: "1.1.0"
+      MODEL_ARCHIVE_URL: "https://github.com/kuwafu/fcitx5-mokz/releases/download/v1.0.1/fcitx5-mokz-v1.0.1-x86_64.tar.gz"
+      MODEL_ARCHIVE_SHA256: "b29fc0959126e2d9a16c435a9a8e5798058eaaf6086925ad3948cbd04d43dc3c"
 
     steps:
       - name: Install dependencies (${{ matrix.distro }})
@@ -123,20 +123,28 @@ jobs:
           echo "=== ctest (mokz_core & hp-ime) ==="
           ctest --test-dir build --output-on-failure
 
-      - name: Release archive install.sh & ldd dependency check
-        if: matrix.distro != 'ubuntu-22.04'
+      - name: Local archive install.sh & ldd dependency check
         run: |
           set -euo pipefail
           WORK_DIR="$(mktemp -d)"
           trap 'rm -rf "$WORK_DIR"' EXIT
 
-          ARCHIVE="${WORK_DIR}/fcitx5-mokz-v${RELEASE_VERSION}-x86_64.tar.gz"
-          curl -fsSL -o "$ARCHIVE" "$RELEASE_URL"
-          echo "${RELEASE_SHA256}  ${ARCHIVE}" | sha256sum -c -
+          MODEL_TAR="${WORK_DIR}/base-models.tar.gz"
+          curl -fsSL -o "$MODEL_TAR" "$MODEL_ARCHIVE_URL"
+          echo "${MODEL_ARCHIVE_SHA256}  ${MODEL_TAR}" | sha256sum -c -
+          tar -xzf "$MODEL_TAR" -C "$WORK_DIR"
+          DATA_SRC="$(find "$WORK_DIR" -maxdepth 3 -type d -name data | head -n1)"
 
-          tar -xzf "$ARCHIVE" -C "$WORK_DIR"
+          STAGE_DIR="${WORK_DIR}/fcitx5-mokz-v${PKG_VERSION}-x86_64"
+          mkdir -p "${STAGE_DIR}/conf" "${STAGE_DIR}/data"
+          cp build/libmokz.so "${STAGE_DIR}/"
+          cp -r packaging/conf/* "${STAGE_DIR}/conf/"
+          cp packaging/install.sh "${STAGE_DIR}/"
+          chmod +x "${STAGE_DIR}/install.sh"
+          cp -f "${DATA_SRC}/"* "${STAGE_DIR}/data/"
+
           (
-            cd "${WORK_DIR}/fcitx5-mokz-v${RELEASE_VERSION}-x86_64"
+            cd "$STAGE_DIR"
             ./install.sh
           )
 
@@ -148,15 +156,15 @@ jobs:
             test -f "/usr/share/fcitx5/mokz/${f}"
           done
 
-          echo "=== ldd (installed release libmokz.so) ==="
+          echo "=== ldd (installed libmokz.so) ==="
           ldd "$INSTALLED_SO"
 
           if ldd "$INSTALLED_SO" | grep -q "not found"; then
-            echo "Error: unresolved shared library dependencies in installed release libmokz.so" >&2
+            echo "Error: unresolved shared library dependencies in installed libmokz.so" >&2
             exit 1
           fi
           if ldd "$INSTALLED_SO" | grep -q "libmarisa"; then
-            echo "Error: libmarisa should be statically linked in release libmokz.so" >&2
+            echo "Error: libmarisa should be statically linked in installed libmokz.so" >&2
             exit 1
           fi
 
@@ -167,9 +175,9 @@ jobs:
           WORK_DIR="$(mktemp -d)"
           trap 'rm -rf "$WORK_DIR"' EXIT
 
-          ./packaging/deb/build-deb.sh --output "${WORK_DIR}/fcitx5-mokz_${RELEASE_VERSION}_amd64.deb"
-          dpkg-deb --info "${WORK_DIR}/fcitx5-mokz_${RELEASE_VERSION}_amd64.deb"
-          dpkg-deb --contents "${WORK_DIR}/fcitx5-mokz_${RELEASE_VERSION}_amd64.deb" | grep -F "./usr/lib/x86_64-linux-gnu/fcitx5/libmokz.so" >/dev/null
+          ./packaging/deb/build-deb.sh --from-build --build-dir ./build --data-dir /usr/share/fcitx5/mokz --output "${WORK_DIR}/fcitx5-mokz_${PKG_VERSION}_amd64.deb"
+          dpkg-deb --info "${WORK_DIR}/fcitx5-mokz_${PKG_VERSION}_amd64.deb"
+          dpkg-deb --contents "${WORK_DIR}/fcitx5-mokz_${PKG_VERSION}_amd64.deb" | grep -F "./usr/lib/x86_64-linux-gnu/fcitx5/libmokz.so" >/dev/null
 
   verify-windows-msvc:
     name: Verify Phase 1 & 2 (x64 Core/Server/IPC/CLI/TSF + x86 IPC/CLI/TSF) on Windows MSVC

@@ -1,0 +1,152 @@
+﻿param(
+    [string]$Version = "1.1.0",
+    [string]$X64BuildDir = "build\win-x64",
+    [string]$X86BuildDir = "build\win-x86",
+    [string]$DataDir = "",
+    [string]$OutputDir = "dist"
+)
+
+$ErrorActionPreference = "Stop"
+
+$scriptDir = $PSScriptRoot
+$repoRoot  = (Resolve-Path (Join-Path $scriptDir "..\..")).Path
+
+function Resolve-RepoPath {
+    param([string]$PathValue)
+    if ([System.IO.Path]::IsPathRooted($PathValue)) {
+        return $PathValue
+    }
+    return (Join-Path $repoRoot $PathValue)
+}
+
+$x64Dir = Resolve-RepoPath $X64BuildDir
+$x86Dir = Resolve-RepoPath $X86BuildDir
+$outDir = Resolve-RepoPath $OutputDir
+
+$serverExe = Join-Path $x64Dir "frontends\windows\server\Release\mokz_server.exe"
+$tsfX64Dll = Join-Path $x64Dir "frontends\windows\tsf\Release\mokz_tsf_x64.dll"
+$tsfX86Dll = Join-Path $x86Dir "frontends\windows\tsf\Release\mokz_tsf_x86.dll"
+$cliExe    = Join-Path $x64Dir "frontends\windows\cli\Release\mokz_ipc_cli.exe"
+
+foreach ($bin in @($serverExe, $tsfX64Dll, $tsfX86Dll, $cliExe)) {
+    if (-not (Test-Path -LiteralPath $bin)) {
+        throw "必須バイナリが見つかりません: $bin"
+    }
+}
+
+# 辞書・言語モデルデータ探索
+$dataCandidates = @()
+if ($DataDir) {
+    $dataCandidates += (Resolve-RepoPath $DataDir)
+}
+$dataCandidates += @(
+    (Join-Path $x64Dir "frontends\windows\server\Release\data"),
+    (Join-Path $env:ProgramData "Mokz\data"),
+    (Join-Path $repoRoot "data")
+)
+
+$resolvedDataDir = ""
+foreach ($cand in $dataCandidates) {
+    if ($cand -and
+        (Test-Path -LiteralPath (Join-Path $cand "dict.bin")) -and
+        (Test-Path -LiteralPath (Join-Path $cand "kenlm.binary")) -and
+        (Test-Path -LiteralPath (Join-Path $cand "reranker.bin"))) {
+        $resolvedDataDir = $cand
+        break
+    }
+}
+if (-not $resolvedDataDir) {
+    throw "辞書・言語モデルデータ (dict.bin, kenlm.binary, reranker.bin) が見つかりません。-DataDir で指定してください。"
+}
+
+Write-Host "=== Mokz Windows x64 配布 ZIP パッケージング (v$Version) ===" -ForegroundColor Cyan
+Write-Host "  x64 Build : $x64Dir"
+Write-Host "  x86 Build : $x86Dir"
+Write-Host "  Data Dir  : $resolvedDataDir"
+
+$zipName  = "fcitx5-mokz-v$Version-windows-x64.zip"
+$zipPath  = Join-Path $outDir $zipName
+$stageDir = Join-Path ([System.IO.Path]::GetTempPath()) ("mokz-win-pkg-" + [System.Guid]::NewGuid().ToString("N"))
+
+try {
+    $stageBinDir  = Join-Path $stageDir "bin"
+    $stageDataDir = Join-Path $stageBinDir "data"
+    New-Item -ItemType Directory -Path $stageDataDir -Force | Out-Null
+
+    # ZIP ルートにはユーザー操作用の 3 ファイルのみ配置
+    Copy-Item -LiteralPath (Join-Path $scriptDir "install.bat")   -Destination (Join-Path $stageDir "install.bat")   -Force
+    Copy-Item -LiteralPath (Join-Path $scriptDir "uninstall.bat") -Destination (Join-Path $stageDir "uninstall.bat") -Force
+
+    $readmeRaw = [System.IO.File]::ReadAllText((Join-Path $scriptDir "README.txt"), [System.Text.Encoding]::UTF8)
+    $readmeRendered = $readmeRaw.Replace("{{VERSION}}", $Version).Replace("`r`n", "`n").Replace("`n", "`r`n")
+    [System.IO.File]::WriteAllText(
+        (Join-Path $stageDir "README.txt"),
+        $readmeRendered,
+        (New-Object System.Text.UTF8Encoding($false))
+    )
+
+    # bin/ サブフォルダにバイナリ・本体スクリプト・ライセンス・辞書データを格納
+    Copy-Item -LiteralPath $serverExe -Destination (Join-Path $stageBinDir "mokz_server.exe") -Force
+    Copy-Item -LiteralPath $tsfX64Dll -Destination (Join-Path $stageBinDir "mokz_tsf_x64.dll") -Force
+    Copy-Item -LiteralPath $tsfX86Dll -Destination (Join-Path $stageBinDir "mokz_tsf_x86.dll") -Force
+    Copy-Item -LiteralPath $cliExe    -Destination (Join-Path $stageBinDir "mokz_ipc_cli.exe") -Force
+    Copy-Item -LiteralPath (Join-Path $scriptDir "install.ps1")   -Destination (Join-Path $stageBinDir "install.ps1")   -Force
+    Copy-Item -LiteralPath (Join-Path $scriptDir "uninstall.ps1") -Destination (Join-Path $stageBinDir "uninstall.ps1") -Force
+
+    foreach ($lic in @("LICENSE", "THIRD_PARTY_LICENSES.md")) {
+        $licPath = Join-Path $repoRoot $lic
+        if (Test-Path -LiteralPath $licPath) {
+            Copy-Item -LiteralPath $licPath -Destination (Join-Path $stageBinDir $lic) -Force
+        }
+    }
+
+    foreach ($model in @("dict.bin", "kenlm.binary", "reranker.bin")) {
+        Copy-Item -LiteralPath (Join-Path $resolvedDataDir $model) -Destination (Join-Path $stageDataDir $model) -Force
+    }
+    $connPath = Join-Path $resolvedDataDir "connection.bin"
+    if (Test-Path -LiteralPath $connPath) {
+        Copy-Item -LiteralPath $connPath -Destination (Join-Path $stageDataDir "connection.bin") -Force
+    }
+
+    # ルート構成の厳格検証（install.bat, uninstall.bat, README.txt の 3 ファイル + bin/ のみ）
+    $rootFiles = @(Get-ChildItem -LiteralPath $stageDir -File | Select-Object -ExpandProperty Name | Sort-Object)
+    $expectedRootFiles = @("install.bat", "README.txt", "uninstall.bat") | Sort-Object
+    if (($rootFiles -join ",") -ne ($expectedRootFiles -join ",")) {
+        throw "ZIP ルートのファイル構成が仕様と一致しません: $($rootFiles -join ', ')"
+    }
+    $rootDirs = @(Get-ChildItem -LiteralPath $stageDir -Directory | Select-Object -ExpandProperty Name)
+    if (($rootDirs -join ",") -ne "bin") {
+        throw "ZIP ルートのディレクトリ構成が仕様と一致しません: $($rootDirs -join ', ')"
+    }
+
+    New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+    if (Test-Path -LiteralPath $zipPath) {
+        Remove-Item -LiteralPath $zipPath -Force
+    }
+
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [System.IO.Compression.ZipFile]::CreateFromDirectory(
+        $stageDir,
+        $zipPath,
+        [System.IO.Compression.CompressionLevel]::Optimal,
+        $false
+    )
+
+    $zipInfo = Get-Item -LiteralPath $zipPath
+    Write-Host "生成完了: $($zipInfo.FullName) ($([Math]::Round($zipInfo.Length / 1MB, 2)) MB)" -ForegroundColor Green
+
+    # ZIP エントリ一覧を出力して検証
+    $archive = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
+    try {
+        Write-Host "ZIP エントリ一覧:"
+        foreach ($entry in ($archive.Entries | Sort-Object FullName)) {
+            Write-Host ("  {0,-42} {1,12:N0} bytes" -f $entry.FullName, $entry.Length)
+        }
+    } finally {
+        $archive.Dispose()
+    }
+} finally {
+    if (Test-Path -LiteralPath $stageDir) {
+        Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}

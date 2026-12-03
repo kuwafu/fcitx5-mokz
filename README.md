@@ -1,15 +1,21 @@
 # fcitx5-mokz
 
-Fcitx5 で使える日本語 IME です。
+Linux (Fcitx5) および Windows (TSF) で使える日本語 IME です。
 
-## インストール (x86_64)
+## インストール (Windows 10 / 11 x64)
 
-[Releases](https://github.com/kuwafu/fcitx5-mokz/releases) から `fcitx5-mokz-v1.0.1-x86_64.tar.gz` を落として実行します。
+[Releases](https://github.com/kuwafu/fcitx5-mokz/releases) から `fcitx5-mokz-v1.1.0-windows-x64.zip` をダウンロードして解凍し、ルートにある `install.bat` をダブルクリックしてください（自動で管理者昇格して導入・登録されます）。
+
+削除する場合は、解凍フォルダ内の `uninstall.bat` を実行します。
+
+## インストール (Linux x86_64)
+
+[Releases](https://github.com/kuwafu/fcitx5-mokz/releases) から `fcitx5-mokz-v1.1.0-x86_64.tar.gz` を落として実行します。
 
 ```bash
-F=$(find . ~/Downloads ~/ダウンロード -maxdepth 1 -name "fcitx5-mokz-v1.0.1-x86_64.tar.gz" 2>/dev/null | head -n1) && \
+F=$(find . ~/Downloads ~/ダウンロード -maxdepth 1 -name "fcitx5-mokz-v1.1.0-x86_64.tar.gz" 2>/dev/null | head -n1) && \
 tar -xzf "$F" && \
-cd fcitx5-mokz-v1.0.1-x86_64 && \
+cd fcitx5-mokz-v1.1.0-x86_64 && \
 sudo ./install.sh && \
 fcitx5 -r -d
 ```
@@ -79,19 +85,19 @@ makepkg -si
 
 ### Debian / Ubuntu (`.deb` パッケージ)
 
-`packaging/deb/build-deb.sh` を使用して、v1.0.1 のリリースアーカイブ（またはローカルのビルド成果物）から `.deb` パッケージを生成できます（`/usr/lib/x86_64-linux-gnu/fcitx5/` および `/usr/share/fcitx5/` に配置されます）。
+`packaging/deb/build-deb.sh` を使用して、v1.1.0 のリリースアーカイブ（またはローカルのビルド成果物）から `.deb` パッケージを生成できます（`/usr/lib/x86_64-linux-gnu/fcitx5/` および `/usr/share/fcitx5/` に配置されます）。
 
 ```bash
 # リリースアーカイブから .deb を生成してインストール
 ./packaging/deb/build-deb.sh
-sudo apt install ./fcitx5-mokz_1.0.1_amd64.deb
+sudo apt install ./fcitx5-mokz_1.1.0_amd64.deb
 ```
 
 手元のリリースアーカイブやローカルビルド成果物を使う場合は以下のようにオプションを指定できます。
 
 ```bash
 # ダウンロード済みアーカイブを指定する場合
-./packaging/deb/build-deb.sh --archive /path/to/fcitx5-mokz-v1.0.1-x86_64.tar.gz
+./packaging/deb/build-deb.sh --archive /path/to/fcitx5-mokz-v1.1.0-x86_64.tar.gz
 
 # ローカルビルド成果物から生成する場合
 ./packaging/deb/build-deb.sh --from-build --build-dir ./build --data-dir /usr/share/fcitx5/mokz
@@ -99,7 +105,7 @@ sudo apt install ./fcitx5-mokz_1.0.1_amd64.deb
 
 ### Fedora
 
-[Releases](https://github.com/kuwafu/fcitx5-mokz/releases) の `fcitx5-mokz-v1.0.1-x86_64.tar.gz` を展開し、`sudo ./install.sh` を実行すると `/usr/lib64/fcitx5/` を自動判別して配置されます。ソースからビルドしてインストールする場合は、以下のようにアドオン配置先を指定してください。
+[Releases](https://github.com/kuwafu/fcitx5-mokz/releases) の `fcitx5-mokz-v1.1.0-x86_64.tar.gz` を展開し、`sudo ./install.sh` を実行すると `/usr/lib64/fcitx5/` を自動判別して配置されます。ソースからビルドしてインストールする場合は、以下のようにアドオン配置先を指定してください。
 
 ```bash
 cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr -DFCITX5_INSTALL_ADDON_DIR=lib64/fcitx5
