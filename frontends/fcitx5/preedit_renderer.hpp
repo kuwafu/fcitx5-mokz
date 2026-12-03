@@ -70,8 +70,11 @@ public:
             text.append(seg.text, flag);
         }
         const std::string fullPreedit = text.toString();
-        const int safeCursorByte = std::clamp(
-            out.preeditCursorByte, 0, static_cast<int>(fullPreedit.size()));
+        // 変換中（CONVERT_STAGE1/2）は縦棒キャレットを常にプリエディット末尾へ固定する
+        const int safeCursorByte =
+            (out.mode != ImeMode::INPUTTING)
+                ? static_cast<int>(fullPreedit.size())
+                : std::clamp(out.preeditCursorByte, 0, static_cast<int>(fullPreedit.size()));
         text.setCursor(safeCursorByte);
         setClientOrServerPreedit(ic, text);
 

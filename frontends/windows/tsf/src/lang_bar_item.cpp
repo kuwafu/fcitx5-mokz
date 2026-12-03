@@ -164,14 +164,14 @@ CLangBarItemButton::CLangBarItemButton(bool initialImeOpen, ModeChangeCallback o
 }
 
 CLangBarItemButton::~CLangBarItemButton() noexcept {
-    sink_.reset();
+    sinks_.clear();
     dllRelease();
 }
 
 void CLangBarItemButton::setImeOpen(bool open) noexcept {
     if (imeOpen_ == open) return;
     imeOpen_ = open;
-    notifyUpdate(TF_LBI_ICON | TF_LBI_TEXT | TF_LBI_STATUS);
+    notifyUpdate(TF_LBI_ICON | TF_LBI_TEXT | TF_LBI_STATUS | TF_LBI_TOOLTIP);
 }
 
 void CLangBarItemButton::clearCallback() noexcept {
@@ -179,8 +179,16 @@ void CLangBarItemButton::clearCallback() noexcept {
 }
 
 void CLangBarItemButton::notifyUpdate(DWORD dwFlags) noexcept {
-    if (sink_) {
-        (void)sink_->OnUpdate(dwFlags);
+    // 通知中の UnadviseSink 再入に備えてスナップショット経由で呼び出す
+    std::vector<ComPtr<ITfLangBarItemSink>> targets;
+    targets.reserve(sinks_.size());
+    for (const auto& entry : sinks_) {
+        if (entry.second) {
+            targets.push_back(entry.second);
+        }
+    }
+    for (const auto& sink : targets) {
+        (void)sink->OnUpdate(dwFlags);
     }
 }
 
@@ -365,25 +373,33 @@ STDMETHODIMP CLangBarItemButton::AdviseSink(REFIID riid, IUnknown* punk, DWORD* 
     if (!::IsEqualIID(riid, IID_ITfLangBarItemSink)) {
         return CONNECT_E_CANNOTCONNECT;
     }
-    if (sink_) {
-        return CONNECT_E_ADVISELIMIT;
-    }
 
     ComPtr<ITfLangBarItemSink> sink;
     if (FAILED(punk->QueryInterface(IID_ITfLangBarItemSink, sink.putVoid())) || !sink) {
         return E_NOINTERFACE;
     }
-    sink_      = std::move(sink);
-    *pdwCookie = kSinkCookie;
+
+    const DWORD cookie = nextSinkCookie_++;
+    if (nextSinkCookie_ == 0) {
+        nextSinkCookie_ = 1;
+    }
+    try {
+        sinks_.emplace_back(cookie, std::move(sink));
+    } catch (...) {
+        return E_OUTOFMEMORY;
+    }
+    *pdwCookie = cookie;
     return S_OK;
 }
 
 STDMETHODIMP CLangBarItemButton::UnadviseSink(DWORD dwCookie) {
-    if (dwCookie != kSinkCookie || !sink_) {
-        return CONNECT_E_NOCONNECTION;
+    for (auto it = sinks_.begin(); it != sinks_.end(); ++it) {
+        if (it->first == dwCookie) {
+            sinks_.erase(it);
+            return S_OK;
+        }
     }
-    sink_.reset();
-    return S_OK;
+    return CONNECT_E_NOCONNECTION;
 }
 
 } // namespace mokz::tsf

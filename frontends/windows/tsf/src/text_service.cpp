@@ -5,6 +5,8 @@
 #include "guids.hpp"
 #include "mokz/ipc/pipe_security.hpp"
 
+#include <array>
+#include <cwchar>
 #include <new>
 #include <string>
 #include <utility>
@@ -13,6 +15,14 @@
 namespace mokz::tsf {
 
 namespace {
+
+constexpr std::array<GUID, kImeTogglePreservedKeyCount> kPreservedKeyGuids = {
+    guids::kPreservedKeyOemAuto,
+    guids::kPreservedKeyOemEnlw,
+    guids::kPreservedKeyKanji,
+    guids::kPreservedKeyAltOem3,
+    guids::kPreservedKeyAltKanji,
+};
 
 std::string currentProcessFileNameUtf8() {
     std::wstring buf(1024, L'\0');
@@ -116,16 +126,21 @@ void setCaretToEndOfRange(ITfContext* pic, TfEditCookie ec, ITfRange* range) noe
 void setCaretAtUtf16Offset(ITfContext* pic,
                            TfEditCookie ec,
                            ITfRange* range,
-                           std::uint32_t utf16Offset) noexcept {
+                           std::uint32_t utf16Offset,
+                           std::uint32_t totalUtf16Len) noexcept {
     if (pic == nullptr || range == nullptr) return;
     ComPtr<ITfRange> caret;
     if (FAILED(range->Clone(caret.put())) || !caret) return;
-    if (FAILED(caret->Collapse(ec, TF_ANCHOR_START))) return;
 
-    if (utf16Offset > 0) {
-        LONG shifted = 0;
-        (void)caret->ShiftStart(ec, static_cast<LONG>(utf16Offset), &shifted, nullptr);
-        (void)caret->Collapse(ec, TF_ANCHOR_START);
+    if (utf16Offset >= totalUtf16Len) {
+        if (FAILED(caret->Collapse(ec, TF_ANCHOR_END))) return;
+    } else {
+        if (FAILED(caret->Collapse(ec, TF_ANCHOR_START))) return;
+        if (utf16Offset > 0) {
+            LONG shifted = 0;
+            (void)caret->ShiftEnd(ec, static_cast<LONG>(utf16Offset), &shifted, nullptr);
+            (void)caret->Collapse(ec, TF_ANCHOR_END);
+        }
     }
 
     TF_SELECTION sel{};
@@ -216,6 +231,7 @@ STDMETHODIMP CTextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD 
             Deactivate();
             return E_FAIL;
         }
+        initPreservedKeys();
         (void)initCompartmentSink();
 
         // 初期 ON/OFF 状態をコンパートメントと同期する（未設定時は日本語入力 ON で開始）
@@ -291,6 +307,7 @@ STDMETHODIMP CTextService::Deactivate() {
 
         uninitLangBarItem();
         uninitCompartmentSink();
+        uninitPreservedKeys();
         uninitKeyEventSink();
         uninitThreadMgrEventSink();
 
@@ -359,6 +376,50 @@ void CTextService::uninitKeyEventSink() noexcept {
         (void)ksMgr->UnadviseKeyEventSink(clientId_);
     }
     keyEventSinkAdvised_ = false;
+}
+
+void CTextService::initPreservedKeys() noexcept {
+    preservedKeysRegistered_.fill(false);
+    if (!threadMgr_ || clientId_ == TF_CLIENTID_NULL) return;
+
+    ComPtr<ITfKeystrokeMgr> ksMgr;
+    if (FAILED(threadMgr_.queryInterface(IID_ITfKeystrokeMgr, ksMgr)) || !ksMgr) {
+        return;
+    }
+
+    const auto& specs = imeTogglePreservedKeys();
+    for (std::size_t i = 0; i < specs.size(); ++i) {
+        TF_PRESERVEDKEY prekey{};
+        prekey.uVKey      = specs[i].vk;
+        prekey.uModifiers = specs[i].modifiers;
+        const wchar_t* desc = specs[i].description != nullptr ? specs[i].description : L"";
+        const ULONG descLen = static_cast<ULONG>(::wcslen(desc));
+        if (SUCCEEDED(ksMgr->PreserveKey(clientId_, kPreservedKeyGuids[i], &prekey, desc, descLen))) {
+            preservedKeysRegistered_[i] = true;
+        }
+    }
+}
+
+void CTextService::uninitPreservedKeys() noexcept {
+    if (!threadMgr_) {
+        preservedKeysRegistered_.fill(false);
+        return;
+    }
+
+    ComPtr<ITfKeystrokeMgr> ksMgr;
+    if (SUCCEEDED(threadMgr_.queryInterface(IID_ITfKeystrokeMgr, ksMgr)) && ksMgr) {
+        const auto& specs = imeTogglePreservedKeys();
+        for (std::size_t i = 0; i < specs.size(); ++i) {
+            if (!preservedKeysRegistered_[i]) continue;
+            TF_PRESERVEDKEY prekey{};
+            prekey.uVKey      = specs[i].vk;
+            prekey.uModifiers = specs[i].modifiers;
+            (void)ksMgr->UnpreserveKey(kPreservedKeyGuids[i], &prekey);
+            preservedKeysRegistered_[i] = false;
+        }
+    } else {
+        preservedKeysRegistered_.fill(false);
+    }
 }
 
 bool CTextService::initCompartmentSink() noexcept {
@@ -464,6 +525,65 @@ void CTextService::updateLangBar() noexcept {
     }
 }
 
+ComPtr<ITfContext> CTextService::resolveActiveContext(ITfContext* preferred) const noexcept {
+    if (preferred != nullptr) {
+        return ComPtr<ITfContext>(preferred, true);
+    }
+    if (focusedContext_) {
+        return focusedContext_;
+    }
+    if (threadMgr_) {
+        ComPtr<ITfDocumentMgr> focusDoc;
+        if (SUCCEEDED(threadMgr_->GetFocus(focusDoc.put())) && focusDoc) {
+            ComPtr<ITfContext> topCtx;
+            if (SUCCEEDED(focusDoc->GetTop(topCtx.put())) && topCtx) {
+                return topCtx;
+            }
+        }
+    }
+    return {};
+}
+
+void CTextService::syncServerImeOpenState(bool open, ITfContext* pic) {
+    if (!pipeClient_ || sessionId_ == 0 || !pipeClient_->isConnected()) {
+        return;
+    }
+
+    const auto action = open ? ipc::CommitActionKind::SetImeOpen
+                             : ipc::CommitActionKind::SetImeClose;
+    const auto res = pipeClient_->commitAction(sessionId_, action);
+    if (res.ok() && res.value.status == ipc::Status::Ok) {
+        mirror_.updateFromSnapshot(res.value.snapshot);
+        ComPtr<ITfContext> ctx = resolveActiveContext(pic);
+        if (res.value.snapshot.hasComposition && ctx) {
+            scheduleApplySnapshot(ctx.get(), res.value.snapshot);
+        } else if (!res.value.snapshot.candidates.visible) {
+            candidateWindow_.hide();
+        }
+    } else if (res.ok() && res.value.status == ipc::Status::UnknownSession) {
+        sessionId_ = 0;
+    }
+}
+
+void CTextService::applyExternalImeOpenChange(bool open, bool fromOpenClose) {
+    // 外部からの Open/Close 変更（言語バークリック等）でも EndComposition は絶対に呼ばず、
+    // コンポジションを維持したまま imeOpen・コンパートメント・タスクバーアイコン・サーバーを同期する。
+    mirror_.imeOpen = open;
+    if (fromOpenClose) {
+        syncConversionModeCompartment(open);
+    } else if (threadMgr_) {
+        ComPtr<ITfCompartmentMgr> compMgr;
+        if (SUCCEEDED(threadMgr_.queryInterface(IID_ITfCompartmentMgr, compMgr)) && compMgr) {
+            const bool prevSyncing = syncingCompartments_;
+            syncingCompartments_   = true;
+            setCompartmentDword(compMgr.get(), clientId_, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, open ? 1 : 0);
+            syncingCompartments_ = prevSyncing;
+        }
+    }
+    updateLangBar();
+    syncServerImeOpenState(open, nullptr);
+}
+
 bool CTextService::readKeyboardOpenClose(bool& outOpen) const noexcept {
     outOpen = false;
     if (!threadMgr_) return false;
@@ -542,16 +662,8 @@ void CTextService::syncStateFromCompartments(bool allowCommit) noexcept {
     if (effectiveOpen != mirror_.imeOpen) {
         mirror_.imeOpen = effectiveOpen;
         updateLangBar();
-        if (allowCommit && pipeClient_ && sessionId_ != 0 && pipeClient_->isConnected()) {
-            const auto action = effectiveOpen ? ipc::CommitActionKind::SetImeOpen
-                                              : ipc::CommitActionKind::SetImeClose;
-            const auto res = pipeClient_->commitAction(sessionId_, action);
-            if (res.ok() && res.value.status == ipc::Status::Ok) {
-                mirror_.updateFromSnapshot(res.value.snapshot);
-                if (res.value.snapshot.hasComposition && focusedContext_) {
-                    scheduleApplySnapshot(focusedContext_.get(), res.value.snapshot);
-                }
-            }
+        if (allowCommit) {
+            syncServerImeOpenState(effectiveOpen, nullptr);
         }
     }
 }
@@ -645,47 +757,13 @@ STDMETHODIMP CTextService::OnChange(REFGUID rguid) {
         if (::IsEqualGUID(rguid, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE)) {
             bool open = false;
             if (readKeyboardOpenClose(open)) {
-                mirror_.imeOpen = open;
-                syncConversionModeCompartment(open);
-                updateLangBar();
-                if (pipeClient_ && sessionId_ != 0 && pipeClient_->isConnected()) {
-                    const auto action = open ? ipc::CommitActionKind::SetImeOpen
-                                             : ipc::CommitActionKind::SetImeClose;
-                    const auto res = pipeClient_->commitAction(sessionId_, action);
-                    if (res.ok() && res.value.status == ipc::Status::Ok) {
-                        mirror_.updateFromSnapshot(res.value.snapshot);
-                        if (res.value.snapshot.hasComposition && focusedContext_) {
-                            scheduleApplySnapshot(focusedContext_.get(), res.value.snapshot);
-                        }
-                    }
-                }
+                applyExternalImeOpenChange(open, true);
             }
         } else if (::IsEqualGUID(rguid, guids::kCompartmentInputModeConversion)) {
             LONG conv = 0;
             if (readConversionMode(conv)) {
                 const bool open = (static_cast<std::uint32_t>(conv) & kConvModeNative) != 0u;
-                mirror_.imeOpen = open;
-                if (threadMgr_) {
-                    ComPtr<ITfCompartmentMgr> compMgr;
-                    if (SUCCEEDED(threadMgr_.queryInterface(IID_ITfCompartmentMgr, compMgr)) && compMgr) {
-                        const bool prevSyncing = syncingCompartments_;
-                        syncingCompartments_   = true;
-                        setCompartmentDword(compMgr.get(), clientId_, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, open ? 1 : 0);
-                        syncingCompartments_ = prevSyncing;
-                    }
-                }
-                updateLangBar();
-                if (pipeClient_ && sessionId_ != 0 && pipeClient_->isConnected()) {
-                    const auto action = open ? ipc::CommitActionKind::SetImeOpen
-                                             : ipc::CommitActionKind::SetImeClose;
-                    const auto res = pipeClient_->commitAction(sessionId_, action);
-                    if (res.ok() && res.value.status == ipc::Status::Ok) {
-                        mirror_.updateFromSnapshot(res.value.snapshot);
-                        if (res.value.snapshot.hasComposition && focusedContext_) {
-                            scheduleApplySnapshot(focusedContext_.get(), res.value.snapshot);
-                        }
-                    }
-                }
+                applyExternalImeOpenChange(open, false);
             }
         }
         return S_OK;
@@ -811,6 +889,9 @@ RawKeyInput CTextService::buildRawKeyInput(WPARAM wParam, LPARAM lParam) const n
             const bool capsOn = (keyState[VK_CAPITAL] & 0x01) != 0;
             const bool upper  = (raw.shiftDown != capsOn);
             raw.unicodeChar   = static_cast<std::uint32_t>(upper ? raw.vk : (raw.vk + ('a' - 'A')));
+        } else if (rc <= 0 && !raw.shiftDown && !raw.ctrlDown && !raw.altDown && !raw.winDown &&
+                   raw.vk >= '0' && raw.vk <= '9') {
+            raw.unicodeChar = static_cast<std::uint32_t>(raw.vk);
         }
     }
     return raw;
@@ -887,22 +968,15 @@ void CTextService::setImeOpen(bool nextOpen, ITfContext* pic) {
     mirror_.imeOpen = nextOpen;
     writeKeyboardOpenClose(nextOpen);
     updateLangBar();
-
-    if (pipeClient_ && sessionId_ != 0 && pipeClient_->isConnected()) {
-        const auto action = nextOpen ? ipc::CommitActionKind::SetImeOpen
-                                     : ipc::CommitActionKind::SetImeClose;
-        const auto res = pipeClient_->commitAction(sessionId_, action);
-        if (res.ok() && res.value.status == ipc::Status::Ok) {
-            mirror_.updateFromSnapshot(res.value.snapshot);
-            if (pic != nullptr && res.value.snapshot.hasComposition) {
-                scheduleApplySnapshot(pic, res.value.snapshot);
-            }
-        }
-    }
+    syncServerImeOpenState(nextOpen, pic);
 }
 
 void CTextService::toggleImeOpenClose(ITfContext* pic) {
-    setImeOpen(!mirror_.imeOpen, pic);
+    const ipc::CommitActionKind action = applyCompositionPreservingToggle(mirror_);
+    const bool nextOpen                = (action == ipc::CommitActionKind::SetImeOpen);
+    writeKeyboardOpenClose(nextOpen);
+    updateLangBar();
+    syncServerImeOpenState(nextOpen, pic);
 }
 
 void CTextService::commitOnFocusLoss(ITfContext* prevContext) {
@@ -1066,10 +1140,40 @@ STDMETHODIMP CTextService::OnKeyUp(ITfContext*, WPARAM, LPARAM, BOOL* pfEaten) {
     return S_OK;
 }
 
-STDMETHODIMP CTextService::OnPreservedKey(ITfContext*, REFGUID, BOOL* pfEaten) {
+STDMETHODIMP CTextService::OnPreservedKey(ITfContext* pic, REFGUID rguid, BOOL* pfEaten) {
     if (pfEaten == nullptr) return E_INVALIDARG;
     *pfEaten = FALSE;
-    return S_OK;
+
+    try {
+        if (!active_) {
+            return S_OK;
+        }
+
+        bool matchedToggle = false;
+        for (const GUID& guid : kPreservedKeyGuids) {
+            if (::IsEqualGUID(rguid, guid)) {
+                matchedToggle = true;
+                break;
+            }
+        }
+        if (!matchedToggle) {
+            return S_OK;
+        }
+
+        if (pic != nullptr) {
+            if (isContextKeyboardDisabled(pic)) {
+                return S_OK;
+            }
+            focusedContext_ = ComPtr<ITfContext>(pic, true);
+        }
+
+        // OS へ処理を渡さず消費し、EndComposition を呼ばずに未確定保持のままモード切替する
+        toggleImeOpenClose(pic);
+        *pfEaten = TRUE;
+        return S_OK;
+    } catch (...) {
+        return S_OK;
+    }
 }
 
 void CTextService::onCandidateClicked(std::uint32_t globalIndex) {
@@ -1313,7 +1417,8 @@ HRESULT CTextService::applySnapshotInEditSession(ITfContext* pic,
                     candidateAnchorRange = compRange;
                 }
                 setCaretAtUtf16Offset(
-                    pic, ec, compRange.get(), computePreeditCaretUtf16Offset(snap));
+                    pic, ec, compRange.get(), computePreeditCaretUtf16Offset(snap),
+                    static_cast<std::uint32_t>(fullPreeditW.size()));
             }
         }
     } else if (composition_) {

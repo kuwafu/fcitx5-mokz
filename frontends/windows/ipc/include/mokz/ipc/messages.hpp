@@ -23,8 +23,8 @@
 //                       u32 n_segments, n * { u8 style, string text },
 //                       u8 candidates_visible, u32 selected_index, u32 page_size,
 //                       u32 n_items, n * string,
-//                       u32 char_pos, u32 preedit_cursor_byte, u8 temp_ascii_mode,
-//                       string pending_romaji, u8 ime_open
+//                       u32 char_pos, u32 preedit_cursor_byte, u32 active_segment_index,
+//                       u8 temp_ascii_mode, string pending_romaji, u8 ime_open
 //
 // 応答は状態ズレ防止のため、常に SessionSnapshot の完全スナップショットを返す。
 
@@ -114,11 +114,12 @@ struct SessionSnapshot {
     std::string                 committedText;
     std::vector<PreeditSegment> preedit;
     CandidateList               candidates;
-    std::uint32_t               charPos           = 0;
-    std::uint32_t               preeditCursorByte = 0;
-    bool                        tempAsciiMode     = false;
+    std::uint32_t               charPos            = 0;
+    std::uint32_t               preeditCursorByte  = 0;
+    std::uint32_t               activeSegmentIndex = 0;
+    bool                        tempAsciiMode      = false;
     std::string                 pendingRomaji;
-    bool                        imeOpen           = true;
+    bool                        imeOpen            = true;
 
     friend bool operator==(const SessionSnapshot&, const SessionSnapshot&) = default;
 };

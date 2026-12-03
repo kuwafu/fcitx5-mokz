@@ -11,6 +11,8 @@
 
 #include "mokz/ipc/messages.hpp"
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 
 namespace mokz::tsf {
@@ -37,6 +39,7 @@ inline constexpr std::uint16_t kVkDown             = 0x28;
 inline constexpr std::uint16_t kVkDelete           = 0x2E;
 inline constexpr std::uint16_t kVkLWin             = 0x5B;
 inline constexpr std::uint16_t kVkRWin             = 0x5C;
+inline constexpr std::uint16_t kVkNumpad0          = 0x60;
 inline constexpr std::uint16_t kVkNumpad1          = 0x61;
 inline constexpr std::uint16_t kVkNumpad9          = 0x69;
 inline constexpr std::uint16_t kVkF6               = 0x75;
@@ -56,37 +59,65 @@ inline constexpr std::uint16_t kVkOem3             = 0xC0; // ` / ~ (US) or 半�
 inline constexpr std::uint16_t kVkDbeAlphanumeric  = 0xF0;
 inline constexpr std::uint16_t kVkDbeKatakana      = 0xF1;
 inline constexpr std::uint16_t kVkDbeHiragana      = 0xF2;
-inline constexpr std::uint16_t kVkDbeSbcsChar      = 0xF3; // 半角/全角 (VK_OEM_AUTO)
-inline constexpr std::uint16_t kVkDbeDbcsChar      = 0xF4; // 半角/全角 (VK_OEM_ENLW)
+inline constexpr std::uint16_t kVkOemAuto          = 0xF3; // 半角/全角 (VK_OEM_AUTO / VK_DBE_SBCSCHAR)
+inline constexpr std::uint16_t kVkOemEnlw          = 0xF4; // 半角/全角 (VK_OEM_ENLW / VK_DBE_DBCSCHAR)
+inline constexpr std::uint16_t kVkDbeSbcsChar      = kVkOemAuto;
+inline constexpr std::uint16_t kVkDbeDbcsChar      = kVkOemEnlw;
 inline constexpr std::uint16_t kVkProcessKey       = 0xE5; // VK_PROCESSKEY
 
 inline constexpr std::uint32_t kConvModeNative     = 0x0001u; // TF_CONVERSIONMODE_NATIVE
+inline constexpr std::uint32_t kTfModNone          = 0x0000u;
+inline constexpr std::uint32_t kTfModAlt           = 0x0001u; // TF_MOD_ALT
 
 // DLL 側にキャッシュする最小ミラー状態（OnTestKeyDown の IPC 省略用）
 struct LocalMirrorState {
-    bool          imeOpen          = false;
-    bool          hasComposition   = false;
-    ipc::ImeMode  mode             = ipc::ImeMode::Inputting;
-    bool          candidateVisible = false;
-    bool          tempAsciiMode    = false;
-    std::uint32_t charPos          = 0;
+    bool          imeOpen            = false;
+    bool          hasComposition     = false;
+    ipc::ImeMode  mode               = ipc::ImeMode::Inputting;
+    bool          candidateVisible   = false;
+    bool          tempAsciiMode      = false;
+    std::uint32_t charPos            = 0;
+    std::uint32_t activeSegmentIndex = 0;
 
     void updateFromSnapshot(const ipc::SessionSnapshot& snap) noexcept {
-        hasComposition   = snap.hasComposition;
-        mode             = snap.mode;
-        candidateVisible = snap.candidates.visible;
-        tempAsciiMode    = snap.tempAsciiMode;
-        charPos          = snap.charPos;
+        hasComposition     = snap.hasComposition;
+        mode               = snap.mode;
+        candidateVisible   = snap.candidates.visible;
+        tempAsciiMode      = snap.tempAsciiMode;
+        charPos            = snap.charPos;
+        activeSegmentIndex = snap.activeSegmentIndex;
     }
 
     void clearComposition() noexcept {
-        hasComposition   = false;
-        mode             = ipc::ImeMode::Inputting;
-        candidateVisible = false;
-        tempAsciiMode    = false;
-        charPos          = 0;
+        hasComposition     = false;
+        mode               = ipc::ImeMode::Inputting;
+        candidateVisible   = false;
+        tempAsciiMode      = false;
+        charPos            = 0;
+        activeSegmentIndex = 0;
     }
 };
+
+enum class PreservedKeyAction : std::uint8_t {
+    None = 0,
+    ToggleImeOpenClose,
+};
+
+struct PreservedKeySpec {
+    std::uint16_t      vk          = 0;
+    std::uint32_t      modifiers   = kTfModNone;
+    PreservedKeyAction action      = PreservedKeyAction::None;
+    const wchar_t*     description = L"";
+};
+
+inline constexpr std::size_t kImeTogglePreservedKeyCount = 5;
+
+// ActivateEx で ITfKeystrokeMgr::PreserveKey に登録する IME トグル用プリザーブキー一覧
+const std::array<PreservedKeySpec, kImeTogglePreservedKeyCount>& imeTogglePreservedKeys() noexcept;
+
+// PreservedKey（またはフォールバック）発火時にコンポジションを破棄せず
+// imeOpen のみをトグルしてサーバーへ送るべき CommitActionKind を返す純粋ヘルパー
+ipc::CommitActionKind applyCompositionPreservingToggle(LocalMirrorState& mirror) noexcept;
 
 struct RawKeyInput {
     std::uint16_t vk          = 0;

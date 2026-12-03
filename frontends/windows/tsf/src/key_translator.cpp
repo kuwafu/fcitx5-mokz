@@ -24,17 +24,34 @@ bool isPureModifierKey(std::uint16_t vk) noexcept {
     }
 }
 
-bool isImeToggleKey(const RawKeyInput& raw) noexcept {
-    if (raw.winDown) return false;
+const std::array<PreservedKeySpec, kImeTogglePreservedKeyCount>& imeTogglePreservedKeys() noexcept {
+    static constexpr std::array<PreservedKeySpec, kImeTogglePreservedKeyCount> kSpecs = {{
+        {kVkOemAuto, kTfModNone, PreservedKeyAction::ToggleImeOpenClose, L"Mokz Toggle IME (Hankaku/Zenkaku Auto)"},
+        {kVkOemEnlw, kTfModNone, PreservedKeyAction::ToggleImeOpenClose, L"Mokz Toggle IME (Hankaku/Zenkaku Enlw)"},
+        {kVkKanji,   kTfModNone, PreservedKeyAction::ToggleImeOpenClose, L"Mokz Toggle IME (Kanji)"},
+        {kVkOem3,    kTfModAlt,  PreservedKeyAction::ToggleImeOpenClose, L"Mokz Toggle IME (Alt+`)"},
+        {kVkKanji,   kTfModAlt,  PreservedKeyAction::ToggleImeOpenClose, L"Mokz Toggle IME (Alt+Kanji)"},
+    }};
+    return kSpecs;
+}
 
-    // JIS 106/109 キーボードの半角/全角キー（VK_DBE_SBCSCHAR / VK_DBE_DBCSCHAR / VK_KANJI）
-    if (!raw.ctrlDown && !raw.altDown &&
-        (raw.vk == kVkDbeSbcsChar || raw.vk == kVkDbeDbcsChar || raw.vk == kVkKanji)) {
+ipc::CommitActionKind applyCompositionPreservingToggle(LocalMirrorState& mirror) noexcept {
+    mirror.imeOpen = !mirror.imeOpen;
+    return mirror.imeOpen ? ipc::CommitActionKind::SetImeOpen
+                          : ipc::CommitActionKind::SetImeClose;
+}
+
+bool isImeToggleKey(const RawKeyInput& raw) noexcept {
+    if (raw.winDown || raw.ctrlDown) return false;
+
+    // JIS 106/109 キーボードの半角/全角キー（VK_OEM_AUTO 0xF3 / VK_OEM_ENLW 0xF4 / VK_KANJI 0x19）
+    if (!raw.altDown &&
+        (raw.vk == kVkOemAuto || raw.vk == kVkOemEnlw || raw.vk == kVkKanji)) {
         return true;
     }
 
-    // US 101/104 キーボードの標準 IME トグル: Alt + ` (VK_OEM_3)
-    if (raw.altDown && !raw.ctrlDown && raw.vk == kVkOem3) {
+    // US Alt + ` (VK_OEM_3) および JIS Alt + 半角/全角 (VK_KANJI)
+    if (raw.altDown && (raw.vk == kVkOem3 || raw.vk == kVkKanji)) {
         return true;
     }
 
@@ -123,9 +140,9 @@ bool translateRawKeyToIpc(const LocalMirrorState& mirror,
         break;
     }
 
-    // テンキー 1..9 は変換中の候補選択にも利用可能にする
-    if (raw.vk >= kVkNumpad1 && raw.vk <= kVkNumpad9) {
-        const auto digit = static_cast<std::uint8_t>('1' + (raw.vk - kVkNumpad1));
+    // テンキー 0..9 は変換中の候補選択・数値入力にも利用可能にする
+    if (raw.vk >= kVkNumpad0 && raw.vk <= kVkNumpad9) {
+        const auto digit = static_cast<std::uint8_t>('0' + (raw.vk - kVkNumpad0));
         outKey = ipc::KeyEvent{ipc::KeyCode::PrintableAscii, mods, digit};
         return true;
     }
@@ -209,7 +226,9 @@ std::uint32_t computePreeditCaretUtf16Offset(const ipc::SessionSnapshot& snap) n
         return 0u;
     }
 
-    std::size_t targetByte = snap.preeditCursorByte;
+    // 変換中（CONVERT_STAGE1/2）は縦棒キャレットを常にプリエディット末尾へ固定する
+    std::size_t targetByte =
+        (snap.mode != ipc::ImeMode::Inputting) ? fullPreedit.size() : snap.preeditCursorByte;
     if (targetByte > fullPreedit.size()) {
         targetByte = fullPreedit.size();
     }

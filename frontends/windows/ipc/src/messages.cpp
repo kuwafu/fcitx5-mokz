@@ -90,6 +90,7 @@ bool encode(BinaryWriter& w, const SessionSnapshot& v) {
 
     w.u32(v.charPos);
     w.u32(v.preeditCursorByte);
+    w.u32(v.activeSegmentIndex);
     w.boolean(v.tempAsciiMode);
     w.string(v.pendingRomaji, kMaxTextBytes);
     w.boolean(v.imeOpen);
@@ -241,8 +242,9 @@ bool decode(BinaryReader& r, SessionSnapshot& out) {
         return false;
     }
 
-    if (!r.u32(s.charPos) || !r.u32(s.preeditCursorByte) || !r.boolean(s.tempAsciiMode) ||
-        !r.string(s.pendingRomaji, kMaxTextBytes) || !r.boolean(s.imeOpen)) {
+    if (!r.u32(s.charPos) || !r.u32(s.preeditCursorByte) || !r.u32(s.activeSegmentIndex) ||
+        !r.boolean(s.tempAsciiMode) || !r.string(s.pendingRomaji, kMaxTextBytes) ||
+        !r.boolean(s.imeOpen)) {
         return false;
     }
 
@@ -428,6 +430,11 @@ void clampSnapshotToLimits(SessionSnapshot& snap) {
     if (c.pageSize > kMaxCandidatePageSize) c.pageSize = kMaxCandidatePageSize;
     if (static_cast<std::uint8_t>(snap.mode) > static_cast<std::uint8_t>(ImeMode::ConvertStage2)) {
         snap.mode = ImeMode::Inputting;
+    }
+    if (snap.preedit.empty()) {
+        snap.activeSegmentIndex = 0;
+    } else if (snap.activeSegmentIndex >= snap.preedit.size()) {
+        snap.activeSegmentIndex = static_cast<std::uint32_t>(snap.preedit.size() - 1);
     }
     snap.pendingRomaji = truncateUtf8(snap.pendingRomaji, kMaxTextBytes);
 }

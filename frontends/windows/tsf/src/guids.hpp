@@ -66,6 +66,32 @@ inline constexpr GUID kGuidLbiInputMode = {
     0x2c77a81e, 0x41cc, 0x4178, {0xa3, 0xa7, 0x5f, 0x8a, 0x98, 0x75, 0x68, 0xe6}
 };
 
+// PreservedKey GUID × 5 (ITfKeystrokeMgr::PreserveKey / OnPreservedKey 用):
+// 1. VK_OEM_AUTO (0xF3, Mod=0): {7E4A6F10-3C8B-4D2E-9A51-8F2C4D7E1010}
+inline constexpr GUID kPreservedKeyOemAuto = {
+    0x7e4a6f10, 0x3c8b, 0x4d2e, {0x9a, 0x51, 0x8f, 0x2c, 0x4d, 0x7e, 0x10, 0x10}
+};
+
+// 2. VK_OEM_ENLW (0xF4, Mod=0): {7E4A6F10-3C8B-4D2E-9A51-8F2C4D7E1011}
+inline constexpr GUID kPreservedKeyOemEnlw = {
+    0x7e4a6f10, 0x3c8b, 0x4d2e, {0x9a, 0x51, 0x8f, 0x2c, 0x4d, 0x7e, 0x10, 0x11}
+};
+
+// 3. VK_KANJI (0x19, Mod=0): {7E4A6F10-3C8B-4D2E-9A51-8F2C4D7E1012}
+inline constexpr GUID kPreservedKeyKanji = {
+    0x7e4a6f10, 0x3c8b, 0x4d2e, {0x9a, 0x51, 0x8f, 0x2c, 0x4d, 0x7e, 0x10, 0x12}
+};
+
+// 4. Alt + VK_OEM_3 (0xC0, Mod=TF_MOD_ALT): {7E4A6F10-3C8B-4D2E-9A51-8F2C4D7E1013}
+inline constexpr GUID kPreservedKeyAltOem3 = {
+    0x7e4a6f10, 0x3c8b, 0x4d2e, {0x9a, 0x51, 0x8f, 0x2c, 0x4d, 0x7e, 0x10, 0x13}
+};
+
+// 5. Alt + VK_KANJI (0x19, Mod=TF_MOD_ALT): {7E4A6F10-3C8B-4D2E-9A51-8F2C4D7E1014}
+inline constexpr GUID kPreservedKeyAltKanji = {
+    0x7e4a6f10, 0x3c8b, 0x4d2e, {0x9a, 0x51, 0x8f, 0x2c, 0x4d, 0x7e, 0x10, 0x14}
+};
+
 inline constexpr wchar_t kTextServiceDescription[] = L"Mokz Japanese IME";
 inline constexpr wchar_t kClsidRegistryGuidStr[]   = L"{7E4A6F10-3C8B-4D2E-9A51-8F2C4D7E1001}";
 

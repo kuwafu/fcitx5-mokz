@@ -65,10 +65,11 @@ ipc::SessionSnapshot toIpcSnapshot(const mokz::SessionOutput& out, bool imeOpen)
     snap.mode              = static_cast<ipc::ImeMode>(static_cast<std::uint8_t>(out.mode));
     snap.hasComposition    = out.hasComposition;
     snap.committedText     = out.committedText;
-    snap.charPos           = out.charPos > 0 ? static_cast<std::uint32_t>(out.charPos) : 0u;
-    snap.preeditCursorByte = out.preeditCursorByte > 0 ? static_cast<std::uint32_t>(out.preeditCursorByte) : 0u;
-    snap.tempAsciiMode     = out.tempAsciiMode;
-    snap.imeOpen           = imeOpen;
+    snap.charPos            = out.charPos > 0 ? static_cast<std::uint32_t>(out.charPos) : 0u;
+    snap.preeditCursorByte  = out.preeditCursorByte > 0 ? static_cast<std::uint32_t>(out.preeditCursorByte) : 0u;
+    snap.activeSegmentIndex = out.activeSegmentIndex > 0 ? static_cast<std::uint32_t>(out.activeSegmentIndex) : 0u;
+    snap.tempAsciiMode      = out.tempAsciiMode;
+    snap.imeOpen            = imeOpen;
 
     snap.preedit.reserve(out.preeditSegments.size());
     for (const auto& seg : out.preeditSegments) {

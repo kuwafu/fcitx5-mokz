@@ -36,6 +36,7 @@ public:
     SessionOutput selectCandidate(int index);
     SessionOutput commitOnDeactivate();
     SessionOutput reset();
+    void flushPending();
 
     // handleKeyEvent(ev) を呼んだ場合に consumed == true となるかを、状態を一切変更せずに判定する。
     // TSF の ITfKeyEventSink::OnTestKeyDown（TEST_KEY_EVENT）用。handleKeyEvent の分岐と厳密に一致させること。
@@ -44,6 +45,7 @@ public:
     bool hasComposition() const noexcept;
     ImeMode mode() const noexcept { return currentMode_; }
     int charPos() const noexcept { return charPos_; }
+    int activeSegmentIndex() const noexcept { return focusedSegmentIndex_; }
     bool tempAsciiMode() const noexcept { return tempAsciiMode_; }
     SessionOutput snapshot(bool consumed = false, std::string committedText = {}) const;
 
@@ -51,7 +53,7 @@ private:
     std::string makeDisplayedTextForCommit() const;
     std::string makeInputtingDisplayText() const;
     bool isCurrentSelectionWhole() const noexcept;
-    int findSegmentIndexForCharPos(int pos) const noexcept;
+    std::vector<ViterbiSegment> segmentCurrentPreedit();
     void flushPendingAtCursor();
     void insertConfirmedAtCursor(std::string_view s);
     void updateTempAsciiAfterErase();

@@ -11,6 +11,8 @@
 
 #include <atomic>
 #include <functional>
+#include <utility>
+#include <vector>
 
 namespace mokz::tsf {
 
@@ -57,14 +59,14 @@ private:
     void notifyUpdate(DWORD dwFlags) noexcept;
     void showContextMenu(POINT pt) noexcept;
 
-    static constexpr DWORD kSinkCookie = 1;
     static constexpr UINT  kMenuIdHiragana = 1;
     static constexpr UINT  kMenuIdAlphanumeric = 2;
 
-    std::atomic<LONG>          refCount_{1};
-    bool                       imeOpen_ = true;
-    ModeChangeCallback         onModeChange_;
-    ComPtr<ITfLangBarItemSink> sink_;
+    std::atomic<LONG>  refCount_{1};
+    bool               imeOpen_ = true;
+    ModeChangeCallback onModeChange_;
+    DWORD              nextSinkCookie_ = 1;
+    std::vector<std::pair<DWORD, ComPtr<ITfLangBarItemSink>>> sinks_;
 };
 
 } // namespace mokz::tsf

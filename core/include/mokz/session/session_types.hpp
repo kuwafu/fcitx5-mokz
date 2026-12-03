@@ -39,9 +39,10 @@ struct SessionOutput {
     std::vector<PreeditSegment> preeditSegments;
     CandidateState              candidates;
 
-    int  charPos           = 0;
-    int  preeditCursorByte = 0;
-    bool tempAsciiMode     = false;
+    int  charPos            = 0;
+    int  preeditCursorByte  = 0;
+    int  activeSegmentIndex = 0;
+    bool tempAsciiMode      = false;
 };
 
 } // namespace mokz

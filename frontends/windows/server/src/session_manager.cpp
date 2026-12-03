@@ -123,6 +123,9 @@ void mergePausedPartsIntoOutput(const std::string& left,
                 mokz::PreeditSegment{left, mokz::PreeditStyle::Underline});
             out.charPos           += leftChars;
             out.preeditCursorByte += static_cast<int>(left.size());
+            if (out.mode != mokz::ImeMode::INPUTTING) {
+                out.activeSegmentIndex += 1;
+            }
         }
         if (!right.empty()) {
             out.preeditSegments.push_back(
@@ -418,6 +421,14 @@ ipc::Status SessionManager::handleKeyEvent(std::uint64_t connectionId,
                     true);
                 return;
             }
+            if (ev.code == mokz::KeyCode::Space && !ev.hasCtrl() && !ev.hasAlt()) {
+                e.pausedLeft.push_back(' ');
+                outSnapshot = buildPausedSnapshot(
+                    e.pausedLeft + e.pausedRight,
+                    static_cast<int>(mokz::KanaUtils::countUtf8Chars(e.pausedLeft)),
+                    true);
+                return;
+            }
             if ((ev.code == mokz::KeyCode::Left || ev.code == mokz::KeyCode::Right) &&
                 !ev.hasCtrl() && !ev.hasAlt()) {
                 std::string combined = e.pausedLeft + e.pausedRight;
@@ -533,29 +544,18 @@ ipc::Status SessionManager::commitAction(std::uint64_t connectionId,
             if (e.imeOpen) {
                 e.imeOpen = false;
                 if (e.session->hasComposition()) {
-                    if (e.session->mode() == mokz::ImeMode::INPUTTING) {
-                        if (e.session->charPos() > 0) {
-                            (void)e.session->handleKeyEvent(mokz::KeyEvent{mokz::KeyCode::Left, mokz::KeyMod_None, 0});
-                            (void)e.session->handleKeyEvent(mokz::KeyEvent{mokz::KeyCode::Right, mokz::KeyMod_None, 0});
-                        } else {
-                            (void)e.session->handleKeyEvent(mokz::KeyEvent{mokz::KeyCode::Left, mokz::KeyMod_None, 0});
-                        }
-                    }
+                    e.session->flushPending();
                     const mokz::SessionOutput snap = e.session->snapshot(false);
                     const std::string inner        = joinPreeditSegments(snap);
-                    const int innerCursorChars     = static_cast<int>(mokz::KanaUtils::countUtf8Chars(
-                        std::string_view(inner).substr(
-                            0, std::min<std::size_t>(
-                                   static_cast<std::size_t>(std::max(0, snap.preeditCursorByte)),
-                                   inner.size()))));
                     e.pausedPreedit = e.pausedLeft + inner + e.pausedRight;
-                    e.pausedCharPos = static_cast<int>(mokz::KanaUtils::countUtf8Chars(e.pausedLeft)) + innerCursorChars;
+                    // 半角英数モードへ切替後は生の ASCII を常に末尾（一番右）へ追記できるようにする
+                    e.pausedCharPos = static_cast<int>(mokz::KanaUtils::countUtf8Chars(e.pausedPreedit));
                     e.pausedLeft.clear();
                     e.pausedRight.clear();
                     (void)e.session->reset();
                 } else if (!e.pausedLeft.empty() || !e.pausedRight.empty()) {
                     e.pausedPreedit = e.pausedLeft + e.pausedRight;
-                    e.pausedCharPos = static_cast<int>(mokz::KanaUtils::countUtf8Chars(e.pausedLeft));
+                    e.pausedCharPos = static_cast<int>(mokz::KanaUtils::countUtf8Chars(e.pausedPreedit));
                     e.pausedLeft.clear();
                     e.pausedRight.clear();
                 }

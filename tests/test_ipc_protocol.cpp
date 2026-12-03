@@ -182,6 +182,7 @@ MOKZ_TEST(AllMessageTypesRoundTripAndWireSizes) {
     resp.snapshot.candidates.items         = {"今日は", "きょうは", "キョウハ"};
     resp.snapshot.charPos                  = 3;
     resp.snapshot.preeditCursorByte        = 9;
+    resp.snapshot.activeSegmentIndex       = 1;
     resp.snapshot.tempAsciiMode            = true;
     resp.snapshot.pendingRomaji            = "k";
     resp.snapshot.imeOpen                  = false;
@@ -340,6 +341,7 @@ MOKZ_TEST(TruncateUtf8AndClampSnapshot) {
 
     SessionSnapshot snap;
     snap.preedit.resize(kMaxPreeditSegments + 5, {"a", PreeditStyle::Underline});
+    snap.activeSegmentIndex       = 9999;
     snap.candidates.visible       = true;
     snap.candidates.selectedIndex = 9999;
     snap.candidates.pageSize      = 0;
@@ -347,6 +349,7 @@ MOKZ_TEST(TruncateUtf8AndClampSnapshot) {
 
     clampSnapshotToLimits(snap);
     EXPECT_EQ(snap.preedit.size(), static_cast<std::size_t>(kMaxPreeditSegments));
+    EXPECT_EQ(snap.activeSegmentIndex, static_cast<std::uint32_t>(kMaxPreeditSegments - 1));
     EXPECT_EQ(snap.candidates.items.size(), static_cast<std::size_t>(kMaxCandidates));
     EXPECT_EQ(snap.candidates.selectedIndex, kMaxCandidates - 1u);
     EXPECT_EQ(snap.candidates.pageSize, 1u);

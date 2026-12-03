@@ -16,6 +16,7 @@
 #include "mokz/tsf/key_translator.hpp"
 #include "tsf_compat.hpp"
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -79,11 +80,16 @@ private:
     void uninitThreadMgrEventSink() noexcept;
     bool initKeyEventSink() noexcept;
     void uninitKeyEventSink() noexcept;
+    void initPreservedKeys() noexcept;
+    void uninitPreservedKeys() noexcept;
     bool initCompartmentSink() noexcept;
     void uninitCompartmentSink() noexcept;
     bool initLangBarItem() noexcept;
     void uninitLangBarItem() noexcept;
     void updateLangBar() noexcept;
+    ComPtr<ITfContext> resolveActiveContext(ITfContext* preferred) const noexcept;
+    void syncServerImeOpenState(bool open, ITfContext* pic);
+    void applyExternalImeOpenChange(bool open, bool fromOpenClose);
 
     bool readKeyboardOpenClose(bool& outOpen) const noexcept;
     bool readConversionMode(LONG& outConvMode) const noexcept;
@@ -140,6 +146,7 @@ private:
     DWORD                  openCloseSinkCookie_      = TF_INVALID_COOKIE;
     DWORD                  conversionModeSinkCookie_ = TF_INVALID_COOKIE;
     bool                   keyEventSinkAdvised_      = false;
+    std::array<bool, kImeTogglePreservedKeyCount> preservedKeysRegistered_{};
     bool                   syncingCompartments_      = false;
     bool                   endingComposition_        = false;
     ComPtr<ITfCompartment> openCloseCompartment_;

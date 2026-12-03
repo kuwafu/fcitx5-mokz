@@ -13,21 +13,80 @@ MOKZ_TEST(ImeToggleKeysJisAndUs) {
 
     KeyEvent outKey;
 
-    // JIS 半角/全角キー (0xF3 / 0xF4 / VK_KANJI)
-    EXPECT_EQ(classifyKeyEvent(mirror, RawKeyInput{kVkDbeSbcsChar, false, false, false, false, 0}, outKey),
+    // JIS 半角/全角キー (VK_OEM_AUTO 0xF3 / VK_OEM_ENLW 0xF4 / VK_KANJI 0x19)
+    EXPECT_EQ(classifyKeyEvent(mirror, RawKeyInput{kVkOemAuto, false, false, false, false, 0}, outKey),
               KeyDecision::ToggleImeOpenClose);
-    EXPECT_EQ(classifyKeyEvent(mirror, RawKeyInput{kVkDbeDbcsChar, false, false, false, false, 0}, outKey),
+    EXPECT_EQ(classifyKeyEvent(mirror, RawKeyInput{kVkOemEnlw, false, false, false, false, 0}, outKey),
               KeyDecision::ToggleImeOpenClose);
     EXPECT_EQ(classifyKeyEvent(mirror, RawKeyInput{kVkKanji, false, false, false, false, 0}, outKey),
               KeyDecision::ToggleImeOpenClose);
 
-    // US キーボード Alt + ` (VK_OEM_3)
+    // US キーボード Alt + ` (VK_OEM_3) および JIS Alt + 半角/全角 (VK_KANJI)
     EXPECT_EQ(classifyKeyEvent(mirror, RawKeyInput{kVkOem3, false, false, true, false, '`'}, outKey),
+              KeyDecision::ToggleImeOpenClose);
+    EXPECT_EQ(classifyKeyEvent(mirror, RawKeyInput{kVkKanji, false, false, true, false, 0}, outKey),
               KeyDecision::ToggleImeOpenClose);
 
     // Alt なしの ` はトグルではない（ASCII モードなら PassThrough）
     EXPECT_EQ(classifyKeyEvent(mirror, RawKeyInput{kVkOem3, false, false, false, false, '`'}, outKey),
               KeyDecision::PassThrough);
+}
+
+MOKZ_TEST(PreservedKeySpecsAndCompositionPreservingToggle) {
+    // 1. PreserveKey 登録一覧に VK_OEM_AUTO (0xF3) / VK_OEM_ENLW (0xF4) / VK_KANJI (0x19) (Mod=0) が含まれること
+    const auto& specs = imeTogglePreservedKeys();
+    auto hasSpec = [&](std::uint16_t vk, std::uint32_t mods) {
+        for (const auto& s : specs) {
+            if (s.vk == vk && s.modifiers == mods &&
+                s.action == PreservedKeyAction::ToggleImeOpenClose) {
+                return true;
+            }
+        }
+        return false;
+    };
+    EXPECT_TRUE(hasSpec(kVkOemAuto, kTfModNone));
+    EXPECT_TRUE(hasSpec(kVkOemEnlw, kTfModNone));
+    EXPECT_TRUE(hasSpec(kVkKanji, kTfModNone));
+    EXPECT_TRUE(hasSpec(kVkOem3, kTfModAlt));
+    EXPECT_TRUE(hasSpec(kVkKanji, kTfModAlt));
+
+    // 2. PreserveKey トグルは hasComposition / mode / charPos / activeSegmentIndex を破棄せず
+    //    imeOpen のみを切り替えて SetImeClose / SetImeOpen を返すこと
+    LocalMirrorState mirror;
+    mirror.imeOpen            = true;
+    mirror.hasComposition     = true;
+    mirror.mode               = ImeMode::ConvertStage2;
+    mirror.candidateVisible   = true;
+    mirror.charPos            = 6;
+    mirror.activeSegmentIndex = 1;
+
+    EXPECT_EQ(applyCompositionPreservingToggle(mirror), CommitActionKind::SetImeClose);
+    EXPECT_FALSE(mirror.imeOpen);
+    EXPECT_TRUE(mirror.hasComposition);
+    EXPECT_EQ(mirror.mode, ImeMode::ConvertStage2);
+    EXPECT_EQ(mirror.charPos, 6u);
+    EXPECT_EQ(mirror.activeSegmentIndex, 1u);
+
+    // 3. hasComposition == true && imeOpen == false の間は全印字可能 ASCII キーが消費されること
+    KeyEvent outKey;
+    for (std::uint32_t ch = 0x21u; ch <= 0x7Eu; ++ch) {
+        const bool isUpper = (ch >= 'A' && ch <= 'Z');
+        const std::uint16_t vk = isUpper ? static_cast<std::uint16_t>(ch)
+                                         : ((ch >= 'a' && ch <= 'z') ? static_cast<std::uint16_t>(ch - 'a' + 'A')
+                                                                     : static_cast<std::uint16_t>(0xBA));
+        const RawKeyInput raw{vk, isUpper, false, false, false, ch};
+        EXPECT_EQ(classifyKeyEvent(mirror, raw, outKey), KeyDecision::QueryServerTestKey);
+        EXPECT_EQ(outKey.code, KeyCode::PrintableAscii);
+        EXPECT_EQ(outKey.ascii, static_cast<std::uint8_t>(ch));
+    }
+    EXPECT_EQ(classifyKeyEvent(mirror, RawKeyInput{kVkSpace, false, false, false, false, ' '}, outKey),
+              KeyDecision::QueryServerTestKey);
+    EXPECT_EQ(outKey.code, KeyCode::Space);
+
+    // 4. 再度トグルすると未確定コンポジションを保ったまま SetImeOpen でかなモードへ戻る
+    EXPECT_EQ(applyCompositionPreservingToggle(mirror), CommitActionKind::SetImeOpen);
+    EXPECT_TRUE(mirror.imeOpen);
+    EXPECT_TRUE(mirror.hasComposition);
 }
 
 MOKZ_TEST(LocalMirrorCacheFastPathMinimizesIpc) {
@@ -218,6 +277,23 @@ MOKZ_TEST(PreeditCaretUtf16OffsetSync) {
     EXPECT_EQ(computePreeditCaretUtf16Offset(multi), 0u);
     multi.preeditCursorByte = 999;
     EXPECT_EQ(computePreeditCaretUtf16Offset(multi), 7u);
+
+    // 変換状態（CONVERT_STAGE2）では左端文節 (activeSegmentIndex == 0) がハイライトされていても
+    // 縦棒キャレットは常にプリエディット末尾（全 UTF-16 長）へ固定されること
+    SessionSnapshot conv;
+    conv.mode               = ImeMode::ConvertStage2;
+    conv.hasComposition     = true;
+    conv.activeSegmentIndex = 0;
+    conv.preedit = {
+        {"今日は", PreeditStyle::Highlight},
+        {"良い", PreeditStyle::Underline},
+        {"天気", PreeditStyle::Underline},
+    };
+    conv.preeditCursorByte = 21; // "今日は良い天気" = 7文字 × 3バイト
+    EXPECT_EQ(computePreeditCaretUtf16Offset(conv), 7u);
+    // 仮に preeditCursorByte が先頭側を指していても変換モードでは末尾へ固定される
+    conv.preeditCursorByte = 0;
+    EXPECT_EQ(computePreeditCaretUtf16Offset(conv), 7u);
 }
 
 MOKZ_TEST(CandidatePagination200Items) {
