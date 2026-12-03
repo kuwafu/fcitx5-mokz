@@ -412,6 +412,57 @@ MOKZ_TEST(CompositionPreservingImeModeToggleInServer) {
         EXPECT_EQ(resp.snapshot.committedText, "てすとv2!");
         EXPECT_FALSE(resp.snapshot.hasComposition);
 
+        // かなモードへ復帰し、予測選択（CONVERT_STAGE1）および文節変換（CONVERT_STAGE2）からの
+        // 次文字入力による強制確定（committedText 送出＋新規 INPUTTING コンポジション開始）を検証
+        runtime.history().recordCommit("あっしりあ", "アッシリア");
+        EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::CommitAction, reqId++,
+                                  CommitActionRequest{sid, CommitActionKind::SetImeOpen}, resp));
+        EXPECT_TRUE(resp.snapshot.imeOpen);
+
+        for (char c : std::string("asshiria")) {
+            EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, reqId++,
+                                      KeyEventRequest{sid, KeyEvent{KeyCode::PrintableAscii, kModNone, static_cast<std::uint8_t>(c)}},
+                                      resp));
+        }
+        EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, reqId++,
+                                  KeyEventRequest{sid, KeyEvent{KeyCode::Tab, kModNone, 0}}, resp));
+        EXPECT_EQ(resp.snapshot.mode, ImeMode::ConvertStage1);
+        EXPECT_EQ(joinPreedit(resp.snapshot), "アッシリア");
+
+        // 確定せず 't' 入力 -> 「アッシリア」が committedText で確定し、新規プリエディット "t" から INPUTTING 開始
+        EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, reqId++,
+                                  KeyEventRequest{sid, KeyEvent{KeyCode::PrintableAscii, kModNone, 't'}}, resp));
+        EXPECT_TRUE(resp.snapshot.consumed);
+        EXPECT_EQ(resp.snapshot.committedText, "アッシリア");
+        EXPECT_EQ(resp.snapshot.mode, ImeMode::Inputting);
+        EXPECT_TRUE(resp.snapshot.hasComposition);
+        EXPECT_EQ(joinPreedit(resp.snapshot), "t");
+        EXPECT_EQ(resp.snapshot.charPos, 1u);
+        EXPECT_EQ(resp.snapshot.preeditCursorByte, 1u);
+
+        // 続けて "e" -> "て" -> Space (CONVERT_STAGE2) -> 'a' 入力で強制確定＋新規 "あ" 開始
+        EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, reqId++,
+                                  KeyEventRequest{sid, KeyEvent{KeyCode::PrintableAscii, kModNone, 'e'}}, resp));
+        EXPECT_EQ(joinPreedit(resp.snapshot), "て");
+        EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, reqId++,
+                                  KeyEventRequest{sid, KeyEvent{KeyCode::Space, kModNone, 0}}, resp));
+        EXPECT_EQ(resp.snapshot.mode, ImeMode::ConvertStage2);
+        EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, reqId++,
+                                  KeyEventRequest{sid, KeyEvent{KeyCode::PrintableAscii, kModNone, 'a'}}, resp));
+        EXPECT_EQ(resp.snapshot.committedText, "て");
+        EXPECT_EQ(resp.snapshot.mode, ImeMode::Inputting);
+        EXPECT_TRUE(resp.snapshot.hasComposition);
+        EXPECT_EQ(joinPreedit(resp.snapshot), "あ");
+
+        // 確定前 BackSpace は強制確定せず INPUTTING へ戻る（1文字削除でコンポジション終了）
+        EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, reqId++,
+                                  KeyEventRequest{sid, KeyEvent{KeyCode::Space, kModNone, 0}}, resp));
+        EXPECT_EQ(resp.snapshot.mode, ImeMode::ConvertStage2);
+        EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, reqId++,
+                                  KeyEventRequest{sid, KeyEvent{KeyCode::BackSpace, kModNone, 0}}, resp));
+        EXPECT_TRUE(resp.snapshot.committedText.empty());
+        EXPECT_FALSE(resp.snapshot.hasComposition);
+
         disp.onConnectionClosed(1);
     }
     std::filesystem::remove_all(tmpDir, ec);

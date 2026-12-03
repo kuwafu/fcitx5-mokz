@@ -573,14 +573,16 @@ MOKZ_TEST(CaretSegmentSeparationSpaceAndTabAndRightEndEdit) {
     EXPECT_EQ(out.preeditCursorByte, static_cast<int>(joinPreedit(out).size()));
 
     // 4. 変換状態（CONVERT_STAGE2）から確定せず新文字を入力 ->
-    //    強制再変換せず INPUTTING（ひらがな表示＋予測更新）へ戻り、末尾へ追記されること
+    //    現在変換中のテキスト（「今日は良い天気」）をその場で強制確定（committedText）し、
+    //    新しい文字（'d'）から新規の未確定入力（INPUTTING）を開始すること
     out = session.handleKeyEvent(asciiKey('d'));
     EXPECT_TRUE(out.consumed);
     EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
-    EXPECT_TRUE(out.committedText.empty());
-    EXPECT_EQ(joinPreedit(out), std::string("きょうはいいてんきd"));
-    EXPECT_EQ(out.charPos, 10);
-    EXPECT_EQ(out.preeditCursorByte, static_cast<int>(joinPreedit(out).size()));
+    EXPECT_TRUE(out.hasComposition);
+    EXPECT_EQ(out.committedText, std::string("今日は良い天気"));
+    EXPECT_EQ(joinPreedit(out), std::string("d"));
+    EXPECT_EQ(out.charPos, 1);
+    EXPECT_EQ(out.preeditCursorByte, 1);
 
     for (char c : std::string("esu")) {
         out = session.handleKeyEvent(asciiKey(c));
@@ -588,21 +590,22 @@ MOKZ_TEST(CaretSegmentSeparationSpaceAndTabAndRightEndEdit) {
         EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
         EXPECT_TRUE(out.committedText.empty());
     }
-    EXPECT_EQ(joinPreedit(out), std::string("きょうはいいてんきです"));
-    EXPECT_EQ(out.charPos, 11); // "きょうはいいてんきです" = 11文字
+    EXPECT_EQ(joinPreedit(out), std::string("です"));
+    EXPECT_EQ(out.charPos, 2);
     EXPECT_TRUE(out.candidates.visible);
 
-    // 5. Space で変換開始 -> 確定前 BackSpace で強制再変換せず INPUTTING（ひらがな＋予測）へ戻ること
+    // 5. Space で変換開始 -> 確定前 BackSpace で強制確定も強制再変換もせず INPUTTING（ひらがな＋予測）へ戻ること
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
     EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
     EXPECT_EQ(out.candidates.selectedIndex, 0);
-    EXPECT_EQ(joinPreedit(out), std::string("今日は良い天気です"));
+    EXPECT_EQ(joinPreedit(out), std::string("です"));
 
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::BackSpace));
     EXPECT_TRUE(out.consumed);
     EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
-    EXPECT_EQ(joinPreedit(out), std::string("きょうはいいてんきで"));
-    EXPECT_EQ(out.charPos, 10);
+    EXPECT_TRUE(out.committedText.empty());
+    EXPECT_EQ(joinPreedit(out), std::string("で"));
+    EXPECT_EQ(out.charPos, 1);
     EXPECT_EQ(out.preeditCursorByte, static_cast<int>(joinPreedit(out).size()));
     EXPECT_TRUE(out.candidates.visible);
     (void)session.reset();
@@ -646,39 +649,55 @@ MOKZ_TEST(CaretSegmentSeparationSpaceAndTabAndRightEndEdit) {
 
     (void)session.reset();
 
-    // 7. Issue #3 回帰:
-    //    (a) 「あっしりあ」で予測候補を選択（Tab / ↓ でインデックスを進めた状態）後、
-    //        確定せず「ってどこだっけ？」を追加入力 -> INPUTTING（ひらがな維持）へ復帰し、
-    //        その後の Space で先頭文節が必ず index 0（1番目の最良候補「アッシリア」）から開始すること
+    // 7. Issue #3 仕様訂正（強制確定ルール）回帰:
+    //    (a) 「あっしりあ」で予測候補（アッシリア）を選択後、確定せず 't' を入力 ->
+    //        「アッシリア」がその場で committedText として強制確定し、
+    //        新規プリエディット "t" から INPUTTING 状態が開始すること
     for (char c : std::string("asshiria")) {
         EXPECT_TRUE(session.handleKeyEvent(asciiKey(c)).consumed);
     }
-    out = session.handleKeyEvent(specialKey(mokz::KeyCode::Down));
+    out = session.handleKeyEvent(specialKey(mokz::KeyCode::Tab));
     EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE1);
-    EXPECT_TRUE(out.candidates.selectedIndex >= 1);
+    EXPECT_EQ(out.candidates.selectedIndex, 0);
+    EXPECT_EQ(joinPreedit(out), std::string("アッシリア"));
 
-    for (char c : std::string("ttedokodakke?")) {
+    out = session.handleKeyEvent(asciiKey('t'));
+    EXPECT_TRUE(out.consumed);
+    EXPECT_EQ(out.committedText, std::string("アッシリア"));
+    EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
+    EXPECT_TRUE(out.hasComposition);
+    EXPECT_EQ(joinPreedit(out), std::string("t"));
+    EXPECT_EQ(out.charPos, 1);
+    EXPECT_EQ(out.preeditCursorByte, 1);
+
+    for (char c : std::string("tedokodakke?")) {
         out = session.handleKeyEvent(asciiKey(c));
         EXPECT_TRUE(out.consumed);
         EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
         EXPECT_TRUE(out.committedText.empty());
     }
-    EXPECT_EQ(joinPreedit(out), std::string("あっしりあってどこだっけ？"));
+    EXPECT_EQ(joinPreedit(out), std::string("ってどこだっけ？"));
 
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
     EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
     EXPECT_EQ(out.activeSegmentIndex, 0);
     EXPECT_EQ(out.candidates.selectedIndex, 0);
     EXPECT_FALSE(out.preeditSegments.empty());
-    EXPECT_EQ(out.preeditSegments[0].text, std::string("アッシリア"));
-    EXPECT_FALSE(out.candidates.items.empty());
-    EXPECT_EQ(out.candidates.items[0], std::string("アッシリア"));
     EXPECT_EQ(out.preeditSegments[0].style, mokz::PreeditStyle::Highlight);
     EXPECT_EQ(out.preeditCursorByte, static_cast<int>(joinPreedit(out).size()));
+
+    // Shift + 大文字でも現在変換中のテキストを強制確定し、大文字から新規 INPUTTING (tempAsciiMode) を開始すること
+    out = session.handleKeyEvent(asciiKey('A', mokz::KeyMod_Shift));
+    EXPECT_TRUE(out.consumed);
+    EXPECT_EQ(out.committedText, std::string("ってどこだっけ？"));
+    EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
+    EXPECT_TRUE(out.hasComposition);
+    EXPECT_TRUE(out.tempAsciiMode);
+    EXPECT_EQ(joinPreedit(out), std::string("A"));
     (void)session.reset();
 
     //    (b) 「アッシリア」選択状態（CONVERT_STAGE2 / CONVERT_STAGE1）で確定前 BackSpace ->
-    //        強制再変換（「あっ｜知り」等）されず、INPUTTING の「あっしり」へ戻ること
+    //        強制確定も強制再変換（「あっ｜知り」等）もされず、INPUTTING の「あっしり」へ戻ること
     for (char c : std::string("asshiria")) {
         EXPECT_TRUE(session.handleKeyEvent(asciiKey(c)).consumed);
     }
@@ -689,6 +708,7 @@ MOKZ_TEST(CaretSegmentSeparationSpaceAndTabAndRightEndEdit) {
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::BackSpace));
     EXPECT_TRUE(out.consumed);
     EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
+    EXPECT_TRUE(out.committedText.empty());
     EXPECT_EQ(joinPreedit(out), std::string("あっしり"));
     EXPECT_EQ(out.charPos, 4);
     EXPECT_EQ(out.candidates.selectedIndex, 0);
@@ -702,6 +722,7 @@ MOKZ_TEST(CaretSegmentSeparationSpaceAndTabAndRightEndEdit) {
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::BackSpace));
     EXPECT_TRUE(out.consumed);
     EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
+    EXPECT_TRUE(out.committedText.empty());
     EXPECT_EQ(joinPreedit(out), std::string("あっしり"));
     EXPECT_EQ(out.charPos, 4);
 

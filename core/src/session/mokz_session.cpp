@@ -927,29 +927,23 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
         }
 
         if (isShiftUppercaseLetter) {
-            // 確定前の追加入力時は予測選択を解除し、未変換入力（INPUTTING）へ戻して末尾へ追記する
-            exitConversionForEditing();
+            // 確定前の次文字入力時は選択中候補をその場で強制確定し、新しい文字から新規 INPUTTING を開始する
+            std::string committed = commitStage1Selection();
             insertShiftUppercase(shiftUppercaseChar);
             updateInputtingSuggestions();
-            return snapshot(true);
+            return snapshot(true, std::move(committed));
         }
 
         if (!hasCtrl && !hasAlt && isPrintable) {
-            // 確定前の追加入力時は予測選択を解除し、未変換ひらがな入力（INPUTTING）へ戻して末尾へ追記する
-            exitConversionForEditing();
+            // 確定前の次文字入力時は選択中候補をその場で強制確定し、新しい文字から新規 INPUTTING を開始する
+            std::string committed = commitStage1Selection();
             rawInput_ += ev.ascii;
-            if (tempAsciiMode_ && isTempAsciiContinueChar(ev.ascii)) {
-                const char buf[2] = {ev.ascii, '\0'};
-                insertConfirmedAtCursor(std::string_view(buf, 1));
-            } else {
-                tempAsciiMode_ = false;
-                auto res = romajiConverter_.feed(ev.ascii);
-                if (!res.committedKana.empty()) {
-                    insertConfirmedAtCursor(res.committedKana);
-                }
+            auto res = romajiConverter_.feed(ev.ascii);
+            if (!res.committedKana.empty()) {
+                insertConfirmedAtCursor(res.committedKana);
             }
             updateInputtingSuggestions();
-            return snapshot(true);
+            return snapshot(true, std::move(committed));
         }
         return snapshot(false);
     }
@@ -1209,29 +1203,23 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
         }
 
         if (isShiftUppercaseLetter) {
-            // 確定前の追加入力時は即時再変換せず INPUTTING へ戻して末尾へ追記する
-            exitConversionForEditing();
+            // 確定前の次文字入力時は現在変換中のテキストを強制確定し、新しい文字から新規 INPUTTING を開始する
+            std::string committed = commitCurrentSelection();
             insertShiftUppercase(shiftUppercaseChar);
             updateInputtingSuggestions();
-            return snapshot(true);
+            return snapshot(true, std::move(committed));
         }
 
         if (!hasCtrl && !hasAlt && isPrintable) {
-            // 確定前の追加入力時は即時再変換せず INPUTTING（ひらがな入力＋予測）へ戻して末尾へ追記する
-            exitConversionForEditing();
+            // 確定前の次文字入力時は現在変換中のテキストを強制確定し、新しい文字から新規 INPUTTING を開始する
+            std::string committed = commitCurrentSelection();
             rawInput_ += ev.ascii;
-            if (tempAsciiMode_ && isTempAsciiContinueChar(ev.ascii)) {
-                const char buf[2] = {ev.ascii, '\0'};
-                insertConfirmedAtCursor(std::string_view(buf, 1));
-            } else {
-                tempAsciiMode_ = false;
-                auto res = romajiConverter_.feed(ev.ascii);
-                if (!res.committedKana.empty()) {
-                    insertConfirmedAtCursor(res.committedKana);
-                }
+            auto res = romajiConverter_.feed(ev.ascii);
+            if (!res.committedKana.empty()) {
+                insertConfirmedAtCursor(res.committedKana);
             }
             updateInputtingSuggestions();
-            return snapshot(true);
+            return snapshot(true, std::move(committed));
         }
     }
 
