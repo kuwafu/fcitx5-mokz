@@ -57,6 +57,7 @@ if(MOKZ_BUILD_WIN_TSF)
         src/display_attribute.cpp
         src/candidate_window.cpp
         src/edit_session.cpp
+        src/lang_bar_item.cpp
         src/text_service.cpp
         mokz_tsf.def
     )

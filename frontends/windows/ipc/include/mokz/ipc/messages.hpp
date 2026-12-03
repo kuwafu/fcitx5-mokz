@@ -22,7 +22,9 @@
 //   SessionSnapshot   : u8 consumed, u8 mode, u8 has_composition, string committed_text,
 //                       u32 n_segments, n * { u8 style, string text },
 //                       u8 candidates_visible, u32 selected_index, u32 page_size,
-//                       u32 n_items, n * string
+//                       u32 n_items, n * string,
+//                       u32 char_pos, u32 preedit_cursor_byte, u8 temp_ascii_mode,
+//                       string pending_romaji, u8 ime_open
 //
 // 応答は状態ズレ防止のため、常に SessionSnapshot の完全スナップショットを返す。
 
@@ -106,12 +108,17 @@ struct CandidateList {
 };
 
 struct SessionSnapshot {
-    bool                        consumed       = false;
-    ImeMode                     mode           = ImeMode::Inputting;
-    bool                        hasComposition = false;
+    bool                        consumed          = false;
+    ImeMode                     mode              = ImeMode::Inputting;
+    bool                        hasComposition    = false;
     std::string                 committedText;
     std::vector<PreeditSegment> preedit;
     CandidateList               candidates;
+    std::uint32_t               charPos           = 0;
+    std::uint32_t               preeditCursorByte = 0;
+    bool                        tempAsciiMode     = false;
+    std::string                 pendingRomaji;
+    bool                        imeOpen           = true;
 
     friend bool operator==(const SessionSnapshot&, const SessionSnapshot&) = default;
 };
@@ -128,9 +135,11 @@ inline constexpr std::uint8_t kMaxClientArchValue = static_cast<std::uint8_t>(Cl
 ClientArch currentClientArch() noexcept;
 
 enum class CommitActionKind : std::uint8_t {
-    Commit     = 1, // 未確定文字列をそのまま確定（フォーカス喪失・Deactivate 時）
-    Cancel     = 2, // 未確定文字列を破棄
-    QueryState = 3, // 状態を変更せずスナップショットのみ取得
+    Commit      = 1, // 未確定文字列をそのまま確定（フォーカス喪失・Deactivate 時）
+    Cancel      = 2, // 未確定文字列を破棄
+    QueryState  = 3, // 状態を変更せずスナップショットのみ取得
+    SetImeOpen  = 4, // かなモード (imeOpen = true) へ切替（未確定コンポジション維持）
+    SetImeClose = 5, // 半角英数モード (imeOpen = false) へ切替（未確定子音フラッシュ＋コンポジション維持）
 };
 
 enum ServerFlagBits : std::uint32_t {

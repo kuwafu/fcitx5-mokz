@@ -304,4 +304,82 @@ MOKZ_TEST(MultithreadedParallelServerDispatch) {
     std::filesystem::remove_all(tmpDir, ec);
 }
 
+MOKZ_TEST(CompositionPreservingImeModeToggleInServer) {
+    const auto tmpDir = std::filesystem::temp_directory_path() / "mokz_test_server_ime_toggle";
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+
+    {
+        mokz::EngineRuntime runtime;
+        runtime.initHistoryOnly(tmpDir / "user");
+
+        SessionManager sessions(runtime);
+        ServerDispatcher disp(runtime, sessions);
+        disp.onConnectionOpened(1);
+
+        SessionStateResponse resp;
+        EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::CreateSession, 1,
+                                  CreateSessionRequest{100, ClientArch::X64, "toggle_test"}, resp));
+        const std::uint64_t sid = resp.sessionId;
+        EXPECT_TRUE(resp.snapshot.imeOpen);
+
+        std::uint64_t reqId = 2;
+        // "nihon" -> "にほ" + 未確定 'n' を残して SetImeClose -> "ん" へフラッシュし未確定維持
+        for (char c : std::string("nihon")) {
+            EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, reqId++,
+                                      KeyEventRequest{sid, KeyEvent{KeyCode::PrintableAscii, kModNone, static_cast<std::uint8_t>(c)}},
+                                      resp));
+        }
+        EXPECT_TRUE(resp.snapshot.hasComposition);
+        EXPECT_EQ(joinPreedit(resp.snapshot), "にほn");
+
+        // かな -> 半角英数切替 (コンポジション維持・未確定 'n' フラッシュ)
+        EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::CommitAction, reqId++,
+                                  CommitActionRequest{sid, CommitActionKind::SetImeClose}, resp));
+        EXPECT_EQ(resp.status, Status::Ok);
+        EXPECT_FALSE(resp.snapshot.imeOpen);
+        EXPECT_TRUE(resp.snapshot.hasComposition);
+        EXPECT_TRUE(resp.snapshot.committedText.empty());
+        EXPECT_EQ(joinPreedit(resp.snapshot), "にほん");
+        EXPECT_EQ(resp.snapshot.charPos, 3u);
+
+        // 半角英数中はローマ字変換なしで生 ASCII ("go") を挿入
+        for (char c : std::string("go")) {
+            EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, reqId++,
+                                      KeyEventRequest{sid, KeyEvent{KeyCode::PrintableAscii, kModNone, static_cast<std::uint8_t>(c)}},
+                                      resp));
+            EXPECT_TRUE(resp.snapshot.consumed);
+            EXPECT_FALSE(resp.snapshot.imeOpen);
+        }
+        EXPECT_EQ(joinPreedit(resp.snapshot), "にほんgo");
+        EXPECT_EQ(resp.snapshot.charPos, 5u);
+
+        // 再度かなモードへ復帰 (コンポジション維持) し、"no" を入力 -> "にほんgoの"
+        EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::CommitAction, reqId++,
+                                  CommitActionRequest{sid, CommitActionKind::SetImeOpen}, resp));
+        EXPECT_TRUE(resp.snapshot.imeOpen);
+        EXPECT_TRUE(resp.snapshot.hasComposition);
+        EXPECT_EQ(joinPreedit(resp.snapshot), "にほんgo");
+
+        for (char c : std::string("no")) {
+            EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, reqId++,
+                                      KeyEventRequest{sid, KeyEvent{KeyCode::PrintableAscii, kModNone, static_cast<std::uint8_t>(c)}},
+                                      resp));
+            EXPECT_TRUE(resp.snapshot.consumed);
+        }
+        EXPECT_EQ(joinPreedit(resp.snapshot), "にほんgoの");
+        EXPECT_EQ(resp.snapshot.charPos, 6u);
+
+        // Enter で全体を確定
+        EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, reqId++,
+                                  KeyEventRequest{sid, KeyEvent{KeyCode::Enter, kModNone, 0}}, resp));
+        EXPECT_TRUE(resp.snapshot.consumed);
+        EXPECT_FALSE(resp.snapshot.hasComposition);
+        EXPECT_EQ(resp.snapshot.committedText, "にほんgoの");
+
+        disp.onConnectionClosed(1);
+    }
+    std::filesystem::remove_all(tmpDir, ec);
+}
+
 MOKZ_TEST_MAIN()

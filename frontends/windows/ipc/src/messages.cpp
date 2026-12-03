@@ -87,6 +87,12 @@ bool encode(BinaryWriter& w, const SessionSnapshot& v) {
     for (const auto& item : c.items) {
         w.string(item, kMaxTextBytes);
     }
+
+    w.u32(v.charPos);
+    w.u32(v.preeditCursorByte);
+    w.boolean(v.tempAsciiMode);
+    w.string(v.pendingRomaji, kMaxTextBytes);
+    w.boolean(v.imeOpen);
     return w.ok();
 }
 
@@ -138,7 +144,7 @@ bool encode(BinaryWriter& w, const SelectCandidateRequest& v) {
 bool encode(BinaryWriter& w, const CommitActionRequest& v) {
     const auto a = static_cast<std::uint8_t>(v.action);
     if (a < static_cast<std::uint8_t>(CommitActionKind::Commit) ||
-        a > static_cast<std::uint8_t>(CommitActionKind::QueryState)) {
+        a > static_cast<std::uint8_t>(CommitActionKind::SetImeClose)) {
         w.fail();
         return false;
     }
@@ -235,6 +241,11 @@ bool decode(BinaryReader& r, SessionSnapshot& out) {
         return false;
     }
 
+    if (!r.u32(s.charPos) || !r.u32(s.preeditCursorByte) || !r.boolean(s.tempAsciiMode) ||
+        !r.string(s.pendingRomaji, kMaxTextBytes) || !r.boolean(s.imeOpen)) {
+        return false;
+    }
+
     out = std::move(s);
     return true;
 }
@@ -323,7 +334,7 @@ bool decode(BinaryReader& r, CommitActionRequest& out) {
     }
     if (!r.u8(action)) return false;
     if (action < static_cast<std::uint8_t>(CommitActionKind::Commit) ||
-        action > static_cast<std::uint8_t>(CommitActionKind::QueryState)) {
+        action > static_cast<std::uint8_t>(CommitActionKind::SetImeClose)) {
         r.fail();
         return false;
     }
@@ -418,6 +429,7 @@ void clampSnapshotToLimits(SessionSnapshot& snap) {
     if (static_cast<std::uint8_t>(snap.mode) > static_cast<std::uint8_t>(ImeMode::ConvertStage2)) {
         snap.mode = ImeMode::Inputting;
     }
+    snap.pendingRomaji = truncateUtf8(snap.pendingRomaji, kMaxTextBytes);
 }
 
 } // namespace mokz::ipc

@@ -159,4 +159,96 @@ MOKZ_TEST(CandidatePopupLayoutAndMonitorClamping) {
     }
 }
 
+MOKZ_TEST(CompositionPreservingAsciiModeKeyRouting) {
+    KeyEvent outKey;
+
+    // 1. hasComposition == true && imeOpen == false:
+    //    キーを素通りさせず QueryServerTestKey とし、生の ASCII 入力・編集をサーバーへ委譲する
+    LocalMirrorState compOff{false, true, ImeMode::Inputting, false, false, 2};
+    EXPECT_EQ(classifyKeyEvent(compOff, RawKeyInput{'A', false, false, false, false, 'a'}, outKey),
+              KeyDecision::QueryServerTestKey);
+    EXPECT_EQ(outKey, (KeyEvent{KeyCode::PrintableAscii, kModNone, 'a'}));
+
+    EXPECT_EQ(classifyKeyEvent(compOff, RawKeyInput{kVkSpace, false, false, false, false, ' '}, outKey),
+              KeyDecision::QueryServerTestKey);
+    EXPECT_EQ(outKey, (KeyEvent{KeyCode::Space, kModNone, 0}));
+
+    EXPECT_EQ(classifyKeyEvent(compOff, RawKeyInput{kVkBack, false, false, false, false, 0}, outKey),
+              KeyDecision::QueryServerTestKey);
+    EXPECT_EQ(classifyKeyEvent(compOff, RawKeyInput{kVkLeft, false, false, false, false, 0}, outKey),
+              KeyDecision::QueryServerTestKey);
+    EXPECT_EQ(classifyKeyEvent(compOff, RawKeyInput{kVkReturn, false, false, false, false, 0}, outKey),
+              KeyDecision::QueryServerTestKey);
+
+    // Ctrl+C 等のショートカットは引き続き PassThrough
+    EXPECT_EQ(classifyKeyEvent(compOff, RawKeyInput{'C', false, true, false, false, 0x03}, outKey),
+              KeyDecision::PassThrough);
+
+    // 半角/全角キーは変換中でも ToggleImeOpenClose
+    EXPECT_EQ(classifyKeyEvent(compOff, RawKeyInput{kVkDbeSbcsChar, false, false, false, false, 0}, outKey),
+              KeyDecision::ToggleImeOpenClose);
+
+    // 2. hasComposition == false && imeOpen == false: パススルー
+    LocalMirrorState idleOff{false, false, ImeMode::Inputting, false, false, 0};
+    EXPECT_EQ(classifyKeyEvent(idleOff, RawKeyInput{'A', false, false, false, false, 'a'}, outKey),
+              KeyDecision::PassThrough);
+}
+
+MOKZ_TEST(PreeditCaretUtf16OffsetSync) {
+    // 「にほんご」(各3バイト = 計12バイト) の途中 (charPos=2, preeditCursorByte=6) -> UTF-16 offset = 2
+    SessionSnapshot snap;
+    snap.hasComposition = true;
+    snap.preedit = {{"にほんご", PreeditStyle::Underline}};
+    snap.charPos = 2;
+    snap.preeditCursorByte = 6;
+    EXPECT_EQ(computePreeditCaretUtf16Offset(snap), 2u);
+
+    // 複数文節 + ASCII + サロゲートペア (😀 = UTF-8 4バイト / UTF-16 2コードユニット)
+    SessionSnapshot multi;
+    multi.hasComposition = true;
+    multi.preedit = {
+        {"今日😀", PreeditStyle::Highlight}, // 3 + 3 + 4 = 10 bytes, UTF-16: 1 + 1 + 2 = 4 units
+        {"abc", PreeditStyle::Underline},
+    };
+    multi.preeditCursorByte = 11; // "今日😀a" -> 4 + 1 = 5 UTF-16 units
+    EXPECT_EQ(computePreeditCaretUtf16Offset(multi), 5u);
+
+    // 先頭 (0) および末尾超過クランプ
+    multi.preeditCursorByte = 0;
+    EXPECT_EQ(computePreeditCaretUtf16Offset(multi), 0u);
+    multi.preeditCursorByte = 999;
+    EXPECT_EQ(computePreeditCaretUtf16Offset(multi), 7u);
+}
+
+MOKZ_TEST(CandidatePagination200Items) {
+    // 160件 (9件/ページ) -> 18ページ (フッター "1/18" 〜 "18/18")
+    const auto p1 = computeCandidatePage(160, 0, 9);
+    EXPECT_EQ(p1.pageStart, 0u);
+    EXPECT_EQ(p1.pageEnd, 9u);
+    EXPECT_EQ(p1.selectedLocal, 0u);
+    EXPECT_EQ(p1.pageNumber, 1u);
+    EXPECT_EQ(p1.totalPages, 18u);
+
+    const auto p2 = computeCandidatePage(160, 9, 9);
+    EXPECT_EQ(p2.pageStart, 9u);
+    EXPECT_EQ(p2.pageEnd, 18u);
+    EXPECT_EQ(p2.selectedLocal, 0u);
+    EXPECT_EQ(p2.pageNumber, 2u);
+    EXPECT_EQ(p2.totalPages, 18u);
+
+    const auto pLast = computeCandidatePage(160, 159, 9);
+    EXPECT_EQ(pLast.pageStart, 153u);
+    EXPECT_EQ(pLast.pageEnd, 160u);
+    EXPECT_EQ(pLast.selectedLocal, 6u);
+    EXPECT_EQ(pLast.pageNumber, 18u);
+    EXPECT_EQ(pLast.totalPages, 18u);
+
+    // 200件 (9件/ページ) -> 23ページ
+    const auto p200 = computeCandidatePage(200, 199, 9);
+    EXPECT_EQ(p200.pageNumber, 23u);
+    EXPECT_EQ(p200.totalPages, 23u);
+    EXPECT_EQ(p200.pageStart, 198u);
+    EXPECT_EQ(p200.pageEnd, 200u);
+}
+
 MOKZ_TEST_MAIN()

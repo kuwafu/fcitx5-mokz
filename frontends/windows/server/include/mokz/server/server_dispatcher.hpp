@@ -23,7 +23,7 @@ namespace mokz::server {
 
 // mokz::ipc::KeyEvent <-> mokz::KeyEvent / mokz::SessionOutput -> mokz::ipc::SessionSnapshot 変換
 mokz::KeyEvent       toCoreKeyEvent(const ipc::KeyEvent& ev) noexcept;
-ipc::SessionSnapshot toIpcSnapshot(const mokz::SessionOutput& out);
+ipc::SessionSnapshot toIpcSnapshot(const mokz::SessionOutput& out, bool imeOpen = true);
 
 class ServerDispatcher {
 public:

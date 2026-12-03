@@ -1,9 +1,146 @@
 #include "mokz/server/session_manager.hpp"
+#include "mokz/input/kana_utils.hpp"
 
+#include <algorithm>
 #include <limits>
 #include <vector>
 
 namespace mokz::server {
+
+namespace {
+
+std::string joinPreeditSegments(const mokz::SessionOutput& out) {
+    std::string s;
+    for (const auto& seg : out.preeditSegments) {
+        s += seg.text;
+    }
+    return s;
+}
+
+mokz::SessionOutput buildPausedSnapshot(const std::string& preedit,
+                                          int charPos,
+                                          bool consumed,
+                                          std::string committedText = {}) {
+    mokz::SessionOutput out;
+    out.consumed       = consumed;
+    out.mode           = mokz::ImeMode::INPUTTING;
+    out.hasComposition = !preedit.empty();
+    out.committedText  = std::move(committedText);
+    if (!preedit.empty()) {
+        const int totalChars = static_cast<int>(mokz::KanaUtils::countUtf8Chars(preedit));
+        const int safePos    = std::clamp(charPos, 0, totalChars);
+        out.charPos           = safePos;
+        out.preeditCursorByte = static_cast<int>(
+            mokz::KanaUtils::charIndexToByteOffset(preedit, safePos));
+        out.preeditSegments.push_back({preedit, mokz::PreeditStyle::Underline});
+    }
+    return out;
+}
+
+bool wouldConsumePausedKey(const mokz::KeyEvent& ev) noexcept {
+    if (ev.hasCtrl() || ev.hasAlt()) return false;
+    switch (ev.code) {
+    case mokz::KeyCode::PrintableAscii:
+    case mokz::KeyCode::Space:
+    case mokz::KeyCode::BackSpace:
+    case mokz::KeyCode::Delete:
+    case mokz::KeyCode::Left:
+    case mokz::KeyCode::Right:
+    case mokz::KeyCode::Enter:
+    case mokz::KeyCode::Escape:
+        return true;
+    default:
+        return false;
+    }
+}
+
+mokz::SessionOutput handlePausedKeyEvent(std::string& preedit,
+                                           int& charPos,
+                                           const mokz::KeyEvent& ev) {
+    if (!wouldConsumePausedKey(ev)) {
+        return buildPausedSnapshot(preedit, charPos, false);
+    }
+
+    const int totalChars = static_cast<int>(mokz::KanaUtils::countUtf8Chars(preedit));
+    charPos              = std::clamp(charPos, 0, totalChars);
+
+    if (ev.code == mokz::KeyCode::PrintableAscii || ev.code == mokz::KeyCode::Space) {
+        const char ch       = (ev.code == mokz::KeyCode::Space) ? ' ' : ev.ascii;
+        const char buf[2]   = {ch, '\0'};
+        preedit             = mokz::KanaUtils::insertAtUtf8Char(preedit, charPos, std::string_view(buf, 1));
+        ++charPos;
+        return buildPausedSnapshot(preedit, charPos, true);
+    }
+
+    if (ev.code == mokz::KeyCode::BackSpace) {
+        if (charPos > 0) {
+            mokz::KanaUtils::eraseUtf8CharAt(preedit, charPos - 1);
+            --charPos;
+        }
+        return buildPausedSnapshot(preedit, charPos, true);
+    }
+
+    if (ev.code == mokz::KeyCode::Delete) {
+        if (charPos < totalChars) {
+            mokz::KanaUtils::eraseUtf8CharAt(preedit, charPos);
+        }
+        return buildPausedSnapshot(preedit, charPos, true);
+    }
+
+    if (ev.code == mokz::KeyCode::Left || ev.code == mokz::KeyCode::Right) {
+        charPos = std::clamp(charPos + (ev.code == mokz::KeyCode::Right ? 1 : -1), 0, totalChars);
+        return buildPausedSnapshot(preedit, charPos, true);
+    }
+
+    if (ev.code == mokz::KeyCode::Enter) {
+        std::string committed = std::move(preedit);
+        preedit.clear();
+        charPos = 0;
+        return buildPausedSnapshot(preedit, charPos, true, std::move(committed));
+    }
+
+    // Escape
+    preedit.clear();
+    charPos = 0;
+    return buildPausedSnapshot(preedit, charPos, true);
+}
+
+void mergePausedPartsIntoOutput(const std::string& left,
+                                const std::string& right,
+                                mokz::SessionOutput& out) {
+    if (left.empty() && right.empty()) return;
+
+    if (!out.committedText.empty()) {
+        out.committedText = left + out.committedText + right;
+        return;
+    }
+
+    if (out.hasComposition) {
+        if (!left.empty()) {
+            const int leftChars = static_cast<int>(mokz::KanaUtils::countUtf8Chars(left));
+            out.preeditSegments.insert(
+                out.preeditSegments.begin(),
+                mokz::PreeditSegment{left, mokz::PreeditStyle::Underline});
+            out.charPos           += leftChars;
+            out.preeditCursorByte += static_cast<int>(left.size());
+        }
+        if (!right.empty()) {
+            out.preeditSegments.push_back(
+                mokz::PreeditSegment{right, mokz::PreeditStyle::Underline});
+        }
+        return;
+    }
+
+    const std::string combined = left + right;
+    if (!combined.empty()) {
+        out = buildPausedSnapshot(
+            combined,
+            static_cast<int>(mokz::KanaUtils::countUtf8Chars(left)),
+            out.consumed);
+    }
+}
+
+} // namespace
 
 SessionManager::SessionManager(mokz::EngineRuntime& runtime, SessionManagerConfig config)
     : runtime_(runtime), config_(config) {
@@ -101,9 +238,11 @@ std::size_t SessionManager::destroyConnectionSessions(std::uint64_t connectionId
 ipc::Status SessionManager::createSession(std::uint64_t connectionId,
                                           const ipc::CreateSessionRequest& req,
                                           std::uint64_t& outSessionId,
-                                          mokz::SessionOutput& outInitialSnapshot) {
+                                          mokz::SessionOutput& outInitialSnapshot,
+                                          bool* outImeOpen) {
     outSessionId       = 0;
     outInitialSnapshot = mokz::SessionOutput{};
+    if (outImeOpen) *outImeOpen = true;
 
     std::shared_ptr<ConnectionSlot> connSlot;
     {
@@ -192,61 +331,243 @@ ipc::Status SessionManager::withSession(std::uint64_t connectionId, std::uint64_
     // SessionManager::mutex_ を解放した状態で接続専用 execMutex のみ取得するため、
     // 他接続の変換とは完全に並列実行される。
     std::lock_guard execLock(entry->owner->execMutex);
-    fn(*entry->session);
+    fn(*entry);
     return ipc::Status::Ok;
 }
 
 ipc::Status SessionManager::testKeyEvent(std::uint64_t connectionId,
                                          std::uint64_t sessionId,
                                          const mokz::KeyEvent& ev,
-                                         mokz::SessionOutput& outSnapshot) {
+                                         mokz::SessionOutput& outSnapshot,
+                                         bool* outImeOpen) {
     outSnapshot = mokz::SessionOutput{};
-    return withSession(connectionId, sessionId, [&](mokz::MokzSession& s) {
-        const bool consumed = s.wouldConsume(ev);
-        outSnapshot         = s.snapshot(consumed);
+    return withSession(connectionId, sessionId, [&](SessionEntry& e) {
+        if (outImeOpen) *outImeOpen = e.imeOpen;
+        if (!e.imeOpen) {
+            if (!e.pausedPreedit.empty()) {
+                outSnapshot = buildPausedSnapshot(e.pausedPreedit, e.pausedCharPos, wouldConsumePausedKey(ev));
+            } else {
+                outSnapshot = mokz::SessionOutput{};
+            }
+            return;
+        }
+        const bool hasPaused = !e.pausedLeft.empty() || !e.pausedRight.empty();
+        if (hasPaused && !e.session->hasComposition()) {
+            const bool consumed = wouldConsumePausedKey(ev) || e.session->wouldConsume(ev);
+            outSnapshot = buildPausedSnapshot(
+                e.pausedLeft + e.pausedRight,
+                static_cast<int>(mokz::KanaUtils::countUtf8Chars(e.pausedLeft)),
+                consumed);
+            return;
+        }
+        const bool consumed = e.session->wouldConsume(ev);
+        outSnapshot         = e.session->snapshot(consumed);
+        mergePausedPartsIntoOutput(e.pausedLeft, e.pausedRight, outSnapshot);
     });
 }
 
 ipc::Status SessionManager::handleKeyEvent(std::uint64_t connectionId,
                                            std::uint64_t sessionId,
                                            const mokz::KeyEvent& ev,
-                                           mokz::SessionOutput& outSnapshot) {
+                                           mokz::SessionOutput& outSnapshot,
+                                           bool* outImeOpen) {
     outSnapshot = mokz::SessionOutput{};
-    return withSession(connectionId, sessionId, [&](mokz::MokzSession& s) {
-        outSnapshot = s.handleKeyEvent(ev);
+    return withSession(connectionId, sessionId, [&](SessionEntry& e) {
+        if (outImeOpen) *outImeOpen = e.imeOpen;
+        if (!e.imeOpen) {
+            if (!e.pausedPreedit.empty()) {
+                outSnapshot = handlePausedKeyEvent(e.pausedPreedit, e.pausedCharPos, ev);
+            } else {
+                outSnapshot = mokz::SessionOutput{};
+            }
+            return;
+        }
+
+        const bool hasPaused = !e.pausedLeft.empty() || !e.pausedRight.empty();
+        if (hasPaused && !e.session->hasComposition()) {
+            if (ev.code == mokz::KeyCode::Escape) {
+                e.pausedLeft.clear();
+                e.pausedRight.clear();
+                outSnapshot = e.session->snapshot(true);
+                return;
+            }
+            if (ev.code == mokz::KeyCode::Enter && !ev.hasCtrl() && !ev.hasAlt()) {
+                std::string committed = e.pausedLeft + e.pausedRight;
+                e.pausedLeft.clear();
+                e.pausedRight.clear();
+                outSnapshot = e.session->snapshot(true, std::move(committed));
+                return;
+            }
+            if (ev.code == mokz::KeyCode::BackSpace && !ev.hasCtrl() && !ev.hasAlt()) {
+                if (!e.pausedLeft.empty()) {
+                    mokz::KanaUtils::popBackUtf8(e.pausedLeft);
+                }
+                outSnapshot = buildPausedSnapshot(
+                    e.pausedLeft + e.pausedRight,
+                    static_cast<int>(mokz::KanaUtils::countUtf8Chars(e.pausedLeft)),
+                    true);
+                return;
+            }
+            if (ev.code == mokz::KeyCode::Delete && !ev.hasCtrl() && !ev.hasAlt()) {
+                if (!e.pausedRight.empty()) {
+                    mokz::KanaUtils::eraseUtf8CharAt(e.pausedRight, 0);
+                }
+                outSnapshot = buildPausedSnapshot(
+                    e.pausedLeft + e.pausedRight,
+                    static_cast<int>(mokz::KanaUtils::countUtf8Chars(e.pausedLeft)),
+                    true);
+                return;
+            }
+            if ((ev.code == mokz::KeyCode::Left || ev.code == mokz::KeyCode::Right) &&
+                !ev.hasCtrl() && !ev.hasAlt()) {
+                std::string combined = e.pausedLeft + e.pausedRight;
+                const int total      = static_cast<int>(mokz::KanaUtils::countUtf8Chars(combined));
+                const int cur        = static_cast<int>(mokz::KanaUtils::countUtf8Chars(e.pausedLeft));
+                const int next       = std::clamp(cur + (ev.code == mokz::KeyCode::Right ? 1 : -1), 0, total);
+                const std::size_t b  = mokz::KanaUtils::charIndexToByteOffset(combined, next);
+                e.pausedLeft         = combined.substr(0, b);
+                e.pausedRight        = combined.substr(b);
+                outSnapshot          = buildPausedSnapshot(combined, next, true);
+                return;
+            }
+        }
+
+        outSnapshot = e.session->handleKeyEvent(ev);
+        if (hasPaused) {
+            if (ev.code == mokz::KeyCode::Escape && outSnapshot.consumed && !outSnapshot.hasComposition) {
+                e.pausedLeft.clear();
+                e.pausedRight.clear();
+                return;
+            }
+            if (!outSnapshot.committedText.empty()) {
+                outSnapshot.committedText = e.pausedLeft + outSnapshot.committedText + e.pausedRight;
+                e.pausedLeft.clear();
+                e.pausedRight.clear();
+                return;
+            }
+            mergePausedPartsIntoOutput(e.pausedLeft, e.pausedRight, outSnapshot);
+        }
     });
 }
 
 ipc::Status SessionManager::selectCandidate(std::uint64_t connectionId,
                                             std::uint64_t sessionId,
                                             std::uint32_t index,
-                                            mokz::SessionOutput& outSnapshot) {
+                                            mokz::SessionOutput& outSnapshot,
+                                            bool* outImeOpen) {
     outSnapshot = mokz::SessionOutput{};
     if (index > static_cast<std::uint32_t>((std::numeric_limits<int>::max)())) {
         return ipc::Status::MalformedRequest;
     }
-    return withSession(connectionId, sessionId, [&](mokz::MokzSession& s) {
-        outSnapshot = s.selectCandidate(static_cast<int>(index));
+    return withSession(connectionId, sessionId, [&](SessionEntry& e) {
+        if (outImeOpen) *outImeOpen = e.imeOpen;
+        outSnapshot = e.session->selectCandidate(static_cast<int>(index));
+        if (!e.pausedLeft.empty() || !e.pausedRight.empty()) {
+            if (!outSnapshot.committedText.empty()) {
+                outSnapshot.committedText = e.pausedLeft + outSnapshot.committedText + e.pausedRight;
+                e.pausedLeft.clear();
+                e.pausedRight.clear();
+            } else {
+                mergePausedPartsIntoOutput(e.pausedLeft, e.pausedRight, outSnapshot);
+            }
+        }
     });
 }
 
 ipc::Status SessionManager::commitAction(std::uint64_t connectionId,
                                          std::uint64_t sessionId,
                                          ipc::CommitActionKind action,
-                                         mokz::SessionOutput& outSnapshot) {
+                                         mokz::SessionOutput& outSnapshot,
+                                         bool* outImeOpen) {
     outSnapshot = mokz::SessionOutput{};
-    return withSession(connectionId, sessionId, [&](mokz::MokzSession& s) {
+    return withSession(connectionId, sessionId, [&](SessionEntry& e) {
         switch (action) {
         case ipc::CommitActionKind::Commit:
-            outSnapshot = s.commitOnDeactivate();
+            if (!e.imeOpen && !e.pausedPreedit.empty()) {
+                std::string committed = std::move(e.pausedPreedit);
+                e.pausedPreedit.clear();
+                e.pausedCharPos = 0;
+                outSnapshot = e.session->snapshot(true, std::move(committed));
+            } else {
+                outSnapshot = e.session->commitOnDeactivate();
+                if (!e.pausedLeft.empty() || !e.pausedRight.empty()) {
+                    outSnapshot.committedText = e.pausedLeft + outSnapshot.committedText + e.pausedRight;
+                    outSnapshot.consumed      = true;
+                    e.pausedLeft.clear();
+                    e.pausedRight.clear();
+                }
+            }
             break;
         case ipc::CommitActionKind::Cancel:
-            outSnapshot = s.reset();
+            e.pausedPreedit.clear();
+            e.pausedCharPos = 0;
+            e.pausedLeft.clear();
+            e.pausedRight.clear();
+            outSnapshot = e.session->reset();
             break;
         case ipc::CommitActionKind::QueryState:
-            outSnapshot = s.snapshot(false);
+            if (!e.imeOpen && !e.pausedPreedit.empty()) {
+                outSnapshot = buildPausedSnapshot(e.pausedPreedit, e.pausedCharPos, false);
+            } else {
+                outSnapshot = e.session->snapshot(false);
+                mergePausedPartsIntoOutput(e.pausedLeft, e.pausedRight, outSnapshot);
+            }
+            break;
+        case ipc::CommitActionKind::SetImeOpen:
+            if (!e.imeOpen) {
+                e.imeOpen = true;
+                if (!e.pausedPreedit.empty()) {
+                    const int total = static_cast<int>(mokz::KanaUtils::countUtf8Chars(e.pausedPreedit));
+                    const int pos   = std::clamp(e.pausedCharPos, 0, total);
+                    const std::size_t splitByte = mokz::KanaUtils::charIndexToByteOffset(e.pausedPreedit, pos);
+                    e.pausedLeft  = e.pausedPreedit.substr(0, splitByte);
+                    e.pausedRight = e.pausedPreedit.substr(splitByte);
+                    e.pausedPreedit.clear();
+                    e.pausedCharPos = 0;
+                }
+            }
+            outSnapshot = e.session->snapshot(false);
+            mergePausedPartsIntoOutput(e.pausedLeft, e.pausedRight, outSnapshot);
+            break;
+        case ipc::CommitActionKind::SetImeClose:
+            if (e.imeOpen) {
+                e.imeOpen = false;
+                if (e.session->hasComposition()) {
+                    if (e.session->mode() == mokz::ImeMode::INPUTTING) {
+                        if (e.session->charPos() > 0) {
+                            (void)e.session->handleKeyEvent(mokz::KeyEvent{mokz::KeyCode::Left, mokz::KeyMod_None, 0});
+                            (void)e.session->handleKeyEvent(mokz::KeyEvent{mokz::KeyCode::Right, mokz::KeyMod_None, 0});
+                        } else {
+                            (void)e.session->handleKeyEvent(mokz::KeyEvent{mokz::KeyCode::Left, mokz::KeyMod_None, 0});
+                        }
+                    }
+                    const mokz::SessionOutput snap = e.session->snapshot(false);
+                    const std::string inner        = joinPreeditSegments(snap);
+                    const int innerCursorChars     = static_cast<int>(mokz::KanaUtils::countUtf8Chars(
+                        std::string_view(inner).substr(
+                            0, std::min<std::size_t>(
+                                   static_cast<std::size_t>(std::max(0, snap.preeditCursorByte)),
+                                   inner.size()))));
+                    e.pausedPreedit = e.pausedLeft + inner + e.pausedRight;
+                    e.pausedCharPos = static_cast<int>(mokz::KanaUtils::countUtf8Chars(e.pausedLeft)) + innerCursorChars;
+                    e.pausedLeft.clear();
+                    e.pausedRight.clear();
+                    (void)e.session->reset();
+                } else if (!e.pausedLeft.empty() || !e.pausedRight.empty()) {
+                    e.pausedPreedit = e.pausedLeft + e.pausedRight;
+                    e.pausedCharPos = static_cast<int>(mokz::KanaUtils::countUtf8Chars(e.pausedLeft));
+                    e.pausedLeft.clear();
+                    e.pausedRight.clear();
+                }
+            }
+            if (!e.pausedPreedit.empty()) {
+                outSnapshot = buildPausedSnapshot(e.pausedPreedit, e.pausedCharPos, false);
+            } else {
+                outSnapshot = e.session->snapshot(false);
+            }
             break;
         }
+        if (outImeOpen) *outImeOpen = e.imeOpen;
     });
 }
 

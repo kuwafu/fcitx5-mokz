@@ -51,7 +51,8 @@ public:
     ipc::Status createSession(std::uint64_t connectionId,
                               const ipc::CreateSessionRequest& req,
                               std::uint64_t& outSessionId,
-                              mokz::SessionOutput& outInitialSnapshot);
+                              mokz::SessionOutput& outInitialSnapshot,
+                              bool* outImeOpen = nullptr);
 
     // 明示的セッション破棄
     ipc::Status destroySession(std::uint64_t connectionId, std::uint64_t sessionId);
@@ -60,25 +61,29 @@ public:
     ipc::Status testKeyEvent(std::uint64_t connectionId,
                              std::uint64_t sessionId,
                              const mokz::KeyEvent& ev,
-                             mokz::SessionOutput& outSnapshot);
+                             mokz::SessionOutput& outSnapshot,
+                             bool* outImeOpen = nullptr);
 
     // キーイベント処理（KEY_EVENT）
     ipc::Status handleKeyEvent(std::uint64_t connectionId,
                                std::uint64_t sessionId,
                                const mokz::KeyEvent& ev,
-                               mokz::SessionOutput& outSnapshot);
+                               mokz::SessionOutput& outSnapshot,
+                               bool* outImeOpen = nullptr);
 
     // 候補クリック選択（SELECT_CANDIDATE）
     ipc::Status selectCandidate(std::uint64_t connectionId,
                                 std::uint64_t sessionId,
                                 std::uint32_t index,
-                                mokz::SessionOutput& outSnapshot);
+                                mokz::SessionOutput& outSnapshot,
+                                bool* outImeOpen = nullptr);
 
-    // フォーカス喪失確定 / リセット / 状態照会（COMMIT_ACTION）
+    // フォーカス喪失確定 / リセット / 状態照会 / IME ON-OFF 切替（COMMIT_ACTION）
     ipc::Status commitAction(std::uint64_t connectionId,
                              std::uint64_t sessionId,
                              ipc::CommitActionKind action,
-                             mokz::SessionOutput& outSnapshot);
+                             mokz::SessionOutput& outSnapshot,
+                             bool* outImeOpen = nullptr);
 
     // 異常例外を起こしたセッションを安全に破棄する
     void discardSession(std::uint64_t connectionId, std::uint64_t sessionId);
@@ -110,7 +115,12 @@ private:
         // MokzSession が必ず ConnectionSlot::workspace より先に破棄される。
         std::shared_ptr<ConnectionSlot>    owner;
         std::unique_ptr<mokz::MokzSession> session;
-        std::uint32_t                      inFlight = 0; // SessionManager::mutex_ 保護下
+        bool                               imeOpen       = true;
+        std::string                        pausedPreedit;
+        int                                pausedCharPos = 0;
+        std::string                        pausedLeft;
+        std::string                        pausedRight;
+        std::uint32_t                      inFlight      = 0; // SessionManager::mutex_ 保護下
         Clock::time_point                  lastActive{}; // SessionManager::mutex_ 保護下
     };
 

@@ -158,18 +158,20 @@ MOKZ_TEST(AllMessageTypesRoundTripAndWireSizes) {
     assertRoundTrip(MsgType::CommitAction, kFlagNone, 8, CommitActionRequest{42, CommitActionKind::Commit}, 9);
     assertRoundTrip(MsgType::CommitAction, kFlagNone, 9, CommitActionRequest{42, CommitActionKind::Cancel}, 9);
     assertRoundTrip(MsgType::CommitAction, kFlagNone, 10, CommitActionRequest{42, CommitActionKind::QueryState}, 9);
+    assertRoundTrip(MsgType::CommitAction, kFlagNone, 101, CommitActionRequest{42, CommitActionKind::SetImeOpen}, 9);
+    assertRoundTrip(MsgType::CommitAction, kFlagNone, 102, CommitActionRequest{42, CommitActionKind::SetImeClose}, 9);
 
     // SHUTDOWN_SERVER (0 bytes)
     assertRoundTrip(MsgType::ShutdownServer, kFlagNone, 11, ShutdownServerRequest{}, 0);
 
-    // SESSION_STATE_RESP (日本語 UTF-8・複数文節・候補リスト完全スナップショット)
+    // SESSION_STATE_RESP (日本語 UTF-8・複数文節・候補リスト・カーソル/モード拡張完全スナップショット)
     SessionStateResponse resp;
-    resp.status                  = Status::Ok;
-    resp.sessionId               = 0x777788889999AAAAull;
-    resp.snapshot.consumed       = true;
-    resp.snapshot.mode           = ImeMode::ConvertStage2;
-    resp.snapshot.hasComposition = true;
-    resp.snapshot.committedText  = "確定済み文字列😀";
+    resp.status                     = Status::Ok;
+    resp.sessionId                  = 0x777788889999AAAAull;
+    resp.snapshot.consumed          = true;
+    resp.snapshot.mode              = ImeMode::ConvertStage2;
+    resp.snapshot.hasComposition    = true;
+    resp.snapshot.committedText     = "確定済み文字列😀";
     resp.snapshot.preedit = {
         {"今日は", PreeditStyle::Highlight},
         {"いい天気です", PreeditStyle::Underline},
@@ -178,6 +180,11 @@ MOKZ_TEST(AllMessageTypesRoundTripAndWireSizes) {
     resp.snapshot.candidates.selectedIndex = 1;
     resp.snapshot.candidates.pageSize      = 9;
     resp.snapshot.candidates.items         = {"今日は", "きょうは", "キョウハ"};
+    resp.snapshot.charPos                  = 3;
+    resp.snapshot.preeditCursorByte        = 9;
+    resp.snapshot.tempAsciiMode            = true;
+    resp.snapshot.pendingRomaji            = "k";
+    resp.snapshot.imeOpen                  = false;
     assertRoundTrip(MsgType::SessionStateResp, kFlagResponse, 12, resp);
 }
 

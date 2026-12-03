@@ -61,6 +61,11 @@ inline constexpr GUID kCompartmentInputModeConversion = {
     0xccf05dd8, 0x4a87, 0x11d7, {0xa6, 0xe2, 0x00, 0x06, 0x5b, 0x84, 0x43, 0x5c}
 };
 
+// GUID_LBI_INPUTMODE: {2C77A81E-41CC-4178-A3A7-5F8A987568E6}
+inline constexpr GUID kGuidLbiInputMode = {
+    0x2c77a81e, 0x41cc, 0x4178, {0xa3, 0xa7, 0x5f, 0x8a, 0x98, 0x75, 0x68, 0xe6}
+};
+
 inline constexpr wchar_t kTextServiceDescription[] = L"Mokz Japanese IME";
 inline constexpr wchar_t kClsidRegistryGuidStr[]   = L"{7E4A6F10-3C8B-4D2E-9A51-8F2C4D7E1001}";
 

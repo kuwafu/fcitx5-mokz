@@ -64,21 +64,27 @@ inline constexpr std::uint32_t kConvModeNative     = 0x0001u; // TF_CONVERSIONMO
 
 // DLL 側にキャッシュする最小ミラー状態（OnTestKeyDown の IPC 省略用）
 struct LocalMirrorState {
-    bool         imeOpen          = false;
-    bool         hasComposition   = false;
-    ipc::ImeMode mode             = ipc::ImeMode::Inputting;
-    bool         candidateVisible = false;
+    bool          imeOpen          = false;
+    bool          hasComposition   = false;
+    ipc::ImeMode  mode             = ipc::ImeMode::Inputting;
+    bool          candidateVisible = false;
+    bool          tempAsciiMode    = false;
+    std::uint32_t charPos          = 0;
 
     void updateFromSnapshot(const ipc::SessionSnapshot& snap) noexcept {
         hasComposition   = snap.hasComposition;
         mode             = snap.mode;
         candidateVisible = snap.candidates.visible;
+        tempAsciiMode    = snap.tempAsciiMode;
+        charPos          = snap.charPos;
     }
 
     void clearComposition() noexcept {
         hasComposition   = false;
         mode             = ipc::ImeMode::Inputting;
         candidateVisible = false;
+        tempAsciiMode    = false;
+        charPos          = 0;
     }
 };
 
@@ -120,5 +126,8 @@ bool computeEffectiveImeOpen(bool hasOpen,
                              bool hasConv,
                              std::uint32_t convVal,
                              bool fallbackOpen) noexcept;
+
+// SessionSnapshot の preeditCursorByte から UTF-16 キャレット位置（コードユニット単位）を算出する
+std::uint32_t computePreeditCaretUtf16Offset(const ipc::SessionSnapshot& snap) noexcept;
 
 } // namespace mokz::tsf

@@ -340,19 +340,17 @@ void CandidateWindow::show(const ipc::CandidateList& candidates,
         return;
     }
 
-    const std::uint32_t pageSize = candidates.pageSize > 0 ? candidates.pageSize : 9u;
-    const std::uint32_t total    = static_cast<std::uint32_t>(candidates.items.size());
-    const std::uint32_t sel      = (std::min)(candidates.selectedIndex, total - 1u);
+    const std::uint32_t total = static_cast<std::uint32_t>(candidates.items.size());
+    const CandidatePageInfo page = computeCandidatePage(total, candidates.selectedIndex, candidates.pageSize);
 
-    pageStart_     = (sel / pageSize) * pageSize;
-    selectedLocal_ = sel - pageStart_;
-    pageNumber_    = (sel / pageSize) + 1u;
-    totalPages_    = (total + pageSize - 1u) / pageSize;
+    pageStart_     = page.pageStart;
+    selectedLocal_ = page.selectedLocal;
+    pageNumber_    = page.pageNumber;
+    totalPages_    = page.totalPages;
 
-    const std::uint32_t pageEnd = (std::min)(pageStart_ + pageSize, total);
     pageItems_.clear();
-    pageItems_.reserve(pageEnd - pageStart_);
-    for (std::uint32_t i = pageStart_; i < pageEnd; ++i) {
+    pageItems_.reserve(page.pageEnd - page.pageStart);
+    for (std::uint32_t i = page.pageStart; i < page.pageEnd; ++i) {
         pageItems_.push_back(ipc::utf8ToWide(candidates.items[i]));
     }
     hoverRow_ = -1;

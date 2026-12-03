@@ -200,4 +200,47 @@ bool computeEffectiveImeOpen(bool hasOpen,
     return fallbackOpen;
 }
 
+std::uint32_t computePreeditCaretUtf16Offset(const ipc::SessionSnapshot& snap) noexcept {
+    std::string fullPreedit;
+    for (const auto& seg : snap.preedit) {
+        fullPreedit += seg.text;
+    }
+    if (fullPreedit.empty()) {
+        return 0u;
+    }
+
+    std::size_t targetByte = snap.preeditCursorByte;
+    if (targetByte > fullPreedit.size()) {
+        targetByte = fullPreedit.size();
+    }
+    // UTF-8 継続バイトの途中で切らないよう先頭バイトまで戻す
+    while (targetByte > 0 && (static_cast<unsigned char>(fullPreedit[targetByte]) & 0xC0u) == 0x80u) {
+        --targetByte;
+    }
+
+    std::uint32_t utf16Units = 0;
+    for (std::size_t i = 0; i < targetByte;) {
+        const unsigned char b = static_cast<unsigned char>(fullPreedit[i]);
+        std::size_t step = 1;
+        if ((b & 0x80u) == 0u) {
+            step = 1;
+            utf16Units += 1;
+        } else if ((b & 0xE0u) == 0xC0u) {
+            step = 2;
+            utf16Units += 1;
+        } else if ((b & 0xF0u) == 0xE0u) {
+            step = 3;
+            utf16Units += 1;
+        } else if ((b & 0xF8u) == 0xF0u) {
+            step = 4;
+            utf16Units += 2; // サロゲートペア
+        } else {
+            step = 1;
+            utf16Units += 1;
+        }
+        i += (i + step <= targetByte) ? step : (targetByte - i);
+    }
+    return utf16Units;
+}
+
 } // namespace mokz::tsf

@@ -10,6 +10,7 @@
 
 #include "candidate_window.hpp"
 #include "com_ptr.hpp"
+#include "lang_bar_item.hpp"
 #include "mokz/ipc/messages.hpp"
 #include "mokz/ipc/pipe_client.hpp"
 #include "mokz/tsf/key_translator.hpp"
@@ -80,6 +81,9 @@ private:
     void uninitKeyEventSink() noexcept;
     bool initCompartmentSink() noexcept;
     void uninitCompartmentSink() noexcept;
+    bool initLangBarItem() noexcept;
+    void uninitLangBarItem() noexcept;
+    void updateLangBar() noexcept;
 
     bool readKeyboardOpenClose(bool& outOpen) const noexcept;
     bool readConversionMode(LONG& outConvMode) const noexcept;
@@ -98,6 +102,7 @@ private:
     bool ensureRemoteSession() noexcept;
     ipc::RpcResult<ipc::SessionStateResponse> sendTestKeyWithRecovery(const ipc::KeyEvent& ipcKey) noexcept;
     ipc::RpcResult<ipc::SessionStateResponse> sendKeyWithRecovery(const ipc::KeyEvent& ipcKey) noexcept;
+    void setImeOpen(bool nextOpen, ITfContext* pic);
     void toggleImeOpenClose(ITfContext* pic);
     void commitOnFocusLoss(ITfContext* prevContext);
     void handleServerFailure(ITfContext* pic) noexcept;
@@ -144,8 +149,10 @@ private:
     TfGuidAtom atomTargetConverted_ = TF_INVALID_GUIDATOM;
     TfGuidAtom atomConverted_       = TF_INVALID_GUIDATOM;
 
-    ComPtr<ITfContext>     focusedContext_;
-    ComPtr<ITfComposition> composition_;
+    ComPtr<ITfContext>          focusedContext_;
+    ComPtr<ITfComposition>      composition_;
+    ComPtr<ITfLangBarItemMgr>   langBarMgr_;
+    ComPtr<CLangBarItemButton>  langBarItem_;
 
     // 遅延初期化される IPC クライアント・ローカルキャッシュ・候補ウィンドウ
     std::unique_ptr<ipc::PipeClient> pipeClient_;

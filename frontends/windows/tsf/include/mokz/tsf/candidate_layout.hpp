@@ -24,6 +24,34 @@ struct PopupPosition {
     std::int32_t y = 0;
 };
 
+struct CandidatePageInfo {
+    std::uint32_t pageStart     = 0;
+    std::uint32_t pageEnd       = 0;
+    std::uint32_t selectedLocal = 0;
+    std::uint32_t pageNumber    = 1;
+    std::uint32_t totalPages    = 1;
+};
+
+inline constexpr CandidatePageInfo computeCandidatePage(
+    std::uint32_t totalItems,
+    std::uint32_t selectedIndex,
+    std::uint32_t pageSize = 9u) noexcept {
+
+    CandidatePageInfo info{};
+    if (totalItems == 0) {
+        return info;
+    }
+    const std::uint32_t safePageSize = pageSize > 0 ? pageSize : 9u;
+    const std::uint32_t sel          = (std::min)(selectedIndex, totalItems - 1u);
+
+    info.pageStart     = (sel / safePageSize) * safePageSize;
+    info.pageEnd       = (std::min)(info.pageStart + safePageSize, totalItems);
+    info.selectedLocal = sel - info.pageStart;
+    info.pageNumber    = (sel / safePageSize) + 1u;
+    info.totalPages    = (totalItems + safePageSize - 1u) / safePageSize;
+    return info;
+}
+
 // キャレット／変換範囲矩形 targetRect の直下へ (popupWidth x popupHeight) を配置し、
 // 下端が workArea.bottom を超える場合は上側へ反転した上で workArea 内へクランプする。
 inline constexpr PopupPosition computeCandidatePopupPosition(

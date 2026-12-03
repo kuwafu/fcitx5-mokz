@@ -59,12 +59,16 @@ mokz::KeyEvent toCoreKeyEvent(const ipc::KeyEvent& ev) noexcept {
     return out;
 }
 
-ipc::SessionSnapshot toIpcSnapshot(const mokz::SessionOutput& out) {
+ipc::SessionSnapshot toIpcSnapshot(const mokz::SessionOutput& out, bool imeOpen) {
     ipc::SessionSnapshot snap;
-    snap.consumed       = out.consumed;
-    snap.mode           = static_cast<ipc::ImeMode>(static_cast<std::uint8_t>(out.mode));
-    snap.hasComposition = out.hasComposition;
-    snap.committedText  = out.committedText;
+    snap.consumed          = out.consumed;
+    snap.mode              = static_cast<ipc::ImeMode>(static_cast<std::uint8_t>(out.mode));
+    snap.hasComposition    = out.hasComposition;
+    snap.committedText     = out.committedText;
+    snap.charPos           = out.charPos > 0 ? static_cast<std::uint32_t>(out.charPos) : 0u;
+    snap.preeditCursorByte = out.preeditCursorByte > 0 ? static_cast<std::uint32_t>(out.preeditCursorByte) : 0u;
+    snap.tempAsciiMode     = out.tempAsciiMode;
+    snap.imeOpen           = imeOpen;
 
     snap.preedit.reserve(out.preeditSegments.size());
     for (const auto& seg : out.preeditSegments) {
@@ -263,7 +267,8 @@ std::vector<std::uint8_t> ServerDispatcher::handleMessage(std::uint64_t connecti
         try {
             std::uint64_t       newSessionId = 0;
             mokz::SessionOutput initialOut;
-            const ipc::Status st = sessions_.createSession(connectionId, req, newSessionId, initialOut);
+            bool                imeOpen = true;
+            const ipc::Status st = sessions_.createSession(connectionId, req, newSessionId, initialOut, &imeOpen);
             if (st != ipc::Status::Ok) {
                 return buildErrorFrame(header.requestId, st);
             }
@@ -275,7 +280,7 @@ std::vector<std::uint8_t> ServerDispatcher::handleMessage(std::uint64_t connecti
                     {"client_name", req.clientName},
                 });
             }
-            return buildStateResponseFrame(header.requestId, ipc::Status::Ok, newSessionId, toIpcSnapshot(initialOut));
+            return buildStateResponseFrame(header.requestId, ipc::Status::Ok, newSessionId, toIpcSnapshot(initialOut, imeOpen));
         } catch (const std::exception& ex) {
             if (logger_ != nullptr) {
                 logger_->log(LogLevel::Error, "create_session_exception", {{"error", ex.what()}});
@@ -306,10 +311,11 @@ std::vector<std::uint8_t> ServerDispatcher::handleMessage(std::uint64_t connecti
         const mokz::KeyEvent coreEv = toCoreKeyEvent(req.key);
         try {
             mokz::SessionOutput out;
+            bool                imeOpen = true;
             const ipc::Status st =
                 (type == ipc::MsgType::TestKeyEvent)
-                    ? sessions_.testKeyEvent(connectionId, req.sessionId, coreEv, out)
-                    : sessions_.handleKeyEvent(connectionId, req.sessionId, coreEv, out);
+                    ? sessions_.testKeyEvent(connectionId, req.sessionId, coreEv, out, &imeOpen)
+                    : sessions_.handleKeyEvent(connectionId, req.sessionId, coreEv, out, &imeOpen);
             if (st != ipc::Status::Ok) {
                 return buildErrorFrame(header.requestId, st, req.sessionId);
             }
@@ -317,7 +323,7 @@ std::vector<std::uint8_t> ServerDispatcher::handleMessage(std::uint64_t connecti
                 (!out.committedText.empty() || (out.consumed && isPurgeKeyEvent(coreEv)))) {
                 markHistoryDirty();
             }
-            return buildStateResponseFrame(header.requestId, ipc::Status::Ok, req.sessionId, toIpcSnapshot(out));
+            return buildStateResponseFrame(header.requestId, ipc::Status::Ok, req.sessionId, toIpcSnapshot(out, imeOpen));
         } catch (const std::exception& ex) {
             sessions_.discardSession(connectionId, req.sessionId);
             if (logger_ != nullptr) {
@@ -346,14 +352,15 @@ std::vector<std::uint8_t> ServerDispatcher::handleMessage(std::uint64_t connecti
         }
         try {
             mokz::SessionOutput out;
-            const ipc::Status st = sessions_.selectCandidate(connectionId, req.sessionId, req.index, out);
+            bool                imeOpen = true;
+            const ipc::Status st = sessions_.selectCandidate(connectionId, req.sessionId, req.index, out, &imeOpen);
             if (st != ipc::Status::Ok) {
                 return buildErrorFrame(header.requestId, st, req.sessionId);
             }
             if (!out.committedText.empty()) {
                 markHistoryDirty();
             }
-            return buildStateResponseFrame(header.requestId, ipc::Status::Ok, req.sessionId, toIpcSnapshot(out));
+            return buildStateResponseFrame(header.requestId, ipc::Status::Ok, req.sessionId, toIpcSnapshot(out, imeOpen));
         } catch (const std::exception& ex) {
             sessions_.discardSession(connectionId, req.sessionId);
             if (logger_ != nullptr) {
@@ -376,11 +383,12 @@ std::vector<std::uint8_t> ServerDispatcher::handleMessage(std::uint64_t connecti
         }
         try {
             mokz::SessionOutput out;
-            const ipc::Status st = sessions_.commitAction(connectionId, req.sessionId, req.action, out);
+            bool                imeOpen = true;
+            const ipc::Status st = sessions_.commitAction(connectionId, req.sessionId, req.action, out, &imeOpen);
             if (st != ipc::Status::Ok) {
                 return buildErrorFrame(header.requestId, st, req.sessionId);
             }
-            return buildStateResponseFrame(header.requestId, ipc::Status::Ok, req.sessionId, toIpcSnapshot(out));
+            return buildStateResponseFrame(header.requestId, ipc::Status::Ok, req.sessionId, toIpcSnapshot(out, imeOpen));
         } catch (const std::exception& ex) {
             sessions_.discardSession(connectionId, req.sessionId);
             if (logger_ != nullptr) {
