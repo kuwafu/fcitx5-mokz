@@ -39,7 +39,7 @@ jobs:
             addon_dir: /usr/lib/fcitx5
 
     env:
-      PKG_VERSION: "1.1.0"
+      PKG_VERSION: "1.1.1"
       MODEL_ARCHIVE_URL: "https://github.com/kuwafu/mokz/releases/download/v1.0.1/fcitx5-mokz-v1.0.1-x86_64.tar.gz"
       MODEL_ARCHIVE_SHA256: "b29fc0959126e2d9a16c435a9a8e5798058eaaf6086925ad3948cbd04d43dc3c"
 

@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v1.1.0)'
+        description: 'Release tag (e.g. v1.1.1)'
         required: true
         type: string
 
@@ -270,13 +270,11 @@ jobs:
 
           ### 主な変更点 (__TAG__)
 
-          * **Windows 10 / 11 (TSF) 版を新規追加**: 64bit / 32bit アプリ・Windows 11 標準アプリ対応の TSF TIP DLL（`mokz_tsf_x64.dll` / `mokz_tsf_x86.dll`）と常駐変換サーバー（`mokz_server.exe`）、ワンクリック導入 ZIP（`install.bat` / `uninstall.bat`）を同梱しました。
-          * **4層アーキテクチャ化 & 変換エンジン改修**: Linux (Fcitx5) と Windows (TSF) で共通のコアエンジン（`mokz_core`）を採用し、連文節変換・予測候補・単漢字辞書大放出・一時英数入力（`Shift + 英字`）を強化しました。
-          * **入力 UX 改善**:
-            * 1回目の `Space` で自動文節区切り変換、`Tab` / `↓` で予測候補選択移動を分離。
-            * 変換中の縦棒キャレットを末尾に維持しつつ `←` / `→` で左端から文節選択移動、`Shift + ←/→` で文節伸縮に対応。
-            * 変換・予測選択中の次文字入力による自動確定、および `BackSpace` による末尾 1 文字削除＆即確定に対応。
-            * `半角/全角` キー押下時に未確定コンポジションを保持したまま日本語（あ）⇔ 英数（A）切替に対応。
+          * **単漢字変換候補を実装 (#7)**: Mozc `single_kanji.tsv`（3,726 読み）ベースの組み込み単漢字辞書を `mokz_core` へ追加し、単一文節・連文節・送り仮名除外語幹（`ちい` → `小`、`うつく` → `美` 等）から即座に単漢字候補を展開できるようにしました。
+          * **Shift + 大文字による一時英語入力モードを強化 (#8)**: `INPUTTING` / `CONVERT_STAGE1` / `CONVERT_STAGE2` のいずれでも直前の日本語文を確定せず未確定のまま保持し、確定されるまで半角英数・スペース・記号を直接入力（タスクバー表示も「A」へ連動）、確定と同時に自動で日本語入力（「あ」）へ復帰するようにしました。
+          * **確定前の「半角/全角」キーでの未確定保持を強化 (#6)**: Windows TSF でコンポジション進行中のコンパートメント書換えによる強制終了を防止しつつ、`TF_MOD_IGNORE_ALL_MODIFIER` による `PreserveKey` 捕捉とサーバー側の未確定復元を強化しました。
+          * **ローマ字連続入力＋削除時のアルファベット残存を修正 (#5)**: 連続子音入力後の BackSpace → 母音追加時に先頭文字がアルファベットのまま残る不具合を修正しました。
+          * **Windows インストーラー改善**: `install.ps1` に `Unblock-File` を追加し、配布 ZIP 展開後の Mark of the Web (`Zone.Identifier`) に起因するセキュリティ警告を抑止しました。
 
           ---
 

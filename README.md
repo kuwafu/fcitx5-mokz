@@ -1,120 +1,218 @@
-# fcitx5-mokz
+# Mokz
 
-Linux (Fcitx5) および Windows (TSF) で使える日本語 IME です。
+**超低レイテンシ・完全ローカル動作のクロスプラットフォーム日本語 IME**（Linux Fcitx5 / Windows 10・11 TSF 対応）
 
-## インストール (Windows 10 / 11 x64)
+C++20 ネイティブ実装の共通変換コア（`mokz_core`）に、ゼロコピー辞書ロード・x86_64 SIMD ランタイム自動最適化・2 段階ハイブリッド変換（MARISA-Trie + 4-gram KenLM + INT8 軽量 GRU リランカー）を組み合わせ、打鍵から変換候補表示までストレスのない応答速度と省フットプリントを実現しています。
 
-[Releases](https://github.com/kuwafu/mokz/releases) から `fcitx5-mokz-v1.1.0-windows-x64.zip` をダウンロードして解凍し、ルートにある `install.bat` をダブルクリックしてください（自動で管理者昇格して導入・登録されます）。
+---
 
-削除する場合は、解凍フォルダ内の `uninstall.bat` を実行します。
+## 技術的ハイライト
 
-## インストール (Linux x86_64)
+### 1. 異常なまでの低レイテンシ設計
+- **ゼロコピー辞書・モデルロード**:
+  Linux では `mmap(PROT_READ, MAP_SHARED)` ＋ `madvise(MADV_WILLNEED)`、Windows では `CreateFileMappingW(PAGE_READONLY)` ＋ `MapViewOfFile` ＋ `PrefetchVirtualMemory` を採用。64 バイト厳密アライメント済みのバイナリ辞書・言語モデルをパースやヒープコピーなしで直接参照します。
+- **探索時の動的メモリアロケーション抑止**:
+  ビーム探索の仮説バッファ（`buckets[121][96]`・`arena[8192]`）およびニューラルリランカー用 Trie アリーナ（`trie_arena[384]`・`p_cache[384][64]`）をセッション／接続ごとの `EngineWorkspace` に事前確保して再利用。変換エンジン本体（`Stage1Engine` / `RerankerEngine`）は完全 `const`・スレッド安全で、スタック消費も最小限（Linux GCC `-Wstack-usage=8192` 警告ゼロ）に抑えています。
+- **2 段階ハイブリッド推論パイプライン**:
+  - **Stage 1（高速ビーム／ビタビ探索）**: MARISA-Trie（1,605,223 トークン、12 バイト固定長 `WordToken`、Mozc 品詞連接行列 `2,672 × 2,672`）と 8-bit 量子化 4-gram 言語モデル（538,740 N-gram エントリ、FNV-1a 32-bit ハッシュ比較）で上位パスを高速探索。
+  - **Stage 2（INT8 軽量 GRU リランカー）**: 2 層文字単位 GRU（`vocab=4,000` / `embed_dim=64` / `hidden_dim=128`、INT8 量子化、モデル容量 501 KiB）で上位候補を**共通接頭辞 Trie** 上で一括スコアリングし、重複する接頭辞の推論計算を排除します。
 
-[Releases](https://github.com/kuwafu/mokz/releases) から `fcitx5-mokz-v1.1.0-x86_64.tar.gz` を落として実行します。
+### 2. x86_64 SIMD アクセラレーター自動最適化
+- 汎用配布バイナリのまま、起動時に 1 回のみ CPUID（`__cpuidex` / `__cpuid_count`）と `xgetbv(0)`（OSXSAVE および XCR0 の AVX `0x06` / AVX-512 `0xE6` 状態保存ビット）を検証し、CPU・OS 双方で安全に実行可能な最速演算カーネルへ関数ポインタを動的ディスパッチします。
+- リランカー演算カーネルを翻訳単位（TU）ごとに分離コンパイルし、以下の優先順で自動選択します：
+  1. **AVX-512 (`AVX512F + AVX512BW + FMA`)**: `reranker_kernel_avx512.cpp`（`/arch:AVX512` / `-mavx512f -mavx512bw -mfma`）
+  2. **AVX2 + FMA**: `reranker_kernel_avx2.cpp`（`/arch:AVX2` / `-mavx2 -mfma`）
+  3. **Scalar フォールバック**: `reranker_kernel_scalar.cpp`（古い CPU や非 x86 環境でも安全に動作）
+- INT8 重みのオンザフライ FP32 展開＋FMA 積和演算に加え、Padé 有理近似を用いたベクトル化 `tanh` / `sigmoid` により、分岐や外部数学ライブラリ呼び出しなしで GRU ステップ演算を完結させています。
 
-```bash
-F=$(find . ~/Downloads ~/ダウンロード -maxdepth 1 -name "fcitx5-mokz-v1.1.0-x86_64.tar.gz" 2>/dev/null | head -n1) && \
-tar -xzf "$F" && \
-cd fcitx5-mokz-v1.1.0-x86_64 && \
-sudo ./install.sh && \
-fcitx5 -r -d
-```
+### 3. 完全ローカル・省フットプリント
+- クラウド通信や巨大ランタイム（Python / Electron / JVM 等）を一切必要としない純粋な C++20 ネイティブ実装です。`marisa-trie` も静的リンクしており、外部ライブラリ依存を最小化しています。
+- バイナリサイズも極めて軽量です（Windows x64/x86 Release ビルド実測・静的 CRT `/MT` および `/guard:cf` 込み）：
+  - `mokz_server.exe`（x64 変換サーバー）: 約 820 KiB
+  - `mokz_tsf_x64.dll`（64bit TSF TIP）: 約 273 KiB
+  - `mokz_tsf_x86.dll`（32bit TSF TIP）: 約 226 KiB
+- 同梱モデルデータ（計約 68.3 MiB）およびユーザー学習履歴（減衰スコア付き `HistoryManager`）はすべてローカルに完結します。
 
-Fcitx5 の設定画面から **Mokz** を追加すれば使えます。
-
-## ビルド
-
-```bash
-cmake -B build -DCMAKE_INSTALL_PREFIX=/usr
-cmake --build build -j$(nproc)
-sudo cmake --install build
-```
-
-## ディストロ別 依存パッケージ
-
-### 依存パッケージ一覧
-
-| ディストリビューション | 実行時依存パッケージ | ソースビルド用依存パッケージ |
+| データファイル | サイズ | 内容 |
 | --- | --- | --- |
-| **Fedora** | `fcitx5` (`fcitx5-configtool`) | `gcc-c++`, `cmake`, `make`, `pkgconf-pkg-config`, `fcitx5-devel` |
-| **Ubuntu / Debian** | `fcitx5` (`fcitx5-config-qt`) | `build-essential`, `cmake`, `pkg-config`, `libfcitx5core-dev` |
-| **Arch Linux** | `fcitx5` (`fcitx5-configtool`) | `base-devel`, `cmake`, `pkgconf`, `fcitx5` |
+| `dict.bin` | 58.6 MiB | MARISA-Trie + 1,605,223 トークン + Mozc 品詞連接行列 (`2,672 × 2,672`) |
+| `kenlm.binary` | 9.2 MiB | 8-bit 量子化 4-gram 言語モデル（538,740 エントリ） |
+| `reranker.bin` | 501 KiB | INT8 量子化 2 層文字単位 GRU リランカー（`vocab=4,000, embed=64, hidden=128`） |
+| 組み込み単漢字辞書 | `mokz_core` 内蔵 | Mozc `single_kanji.tsv` ベース（3,726 読み、O(log N) 二分探索） |
 
-### 依存パッケージ導入コマンド
+### 4. クロスプラットフォーム統一コア
+- 入力状態機械・ローマ字変換・単漢字辞書・ビタビ探索・GRU リランカー・学習履歴を OS 非依存の共通コア（`mokz_core`）に集約し、**Linux（Fcitx5）** と **Windows 10/11（TSF）** で同一の変換品質と操作感を提供します。
 
-#### Fedora
+---
+
+## インストール手順（v1.1.1）
+
+最新の配布ファイルは [GitHub Releases](https://github.com/kuwafu/mokz/releases) からダウンロードできます。
+
+| 対象環境 | 配布ファイル |
+| --- | --- |
+| **Windows 10 / 11 (x64)** | `fcitx5-mokz-v1.1.1-windows-x64.zip` |
+| **Ubuntu / Debian (amd64)** | `fcitx5-mokz_1.1.1_amd64.deb` |
+| **Linux 汎用 (Fedora / Ubuntu / Arch / x86_64)** | `fcitx5-mokz-v1.1.1-x86_64.tar.gz` |
+| **Linux ソースコード版（ローカルビルド）** | `fcitx5-mokz-v1.1.1-source.tar.gz` |
+
+### Windows 10 / 11 (x64)
+
+1. [Releases](https://github.com/kuwafu/mokz/releases) から `fcitx5-mokz-v1.1.1-windows-x64.zip` をダウンロードし、任意のフォルダへ**すべて展開（解凍）**します（ZIP の中から直接実行せず、必ず展開してください）。
+2. 展開したフォルダ直下にある `install.bat` をダブルクリックします。
+   - **Windows Defender SmartScreen（「Windows によって PC が保護されました」）が表示された場合**: 「**詳細情報**」をクリックし、「**実行**」を選択してください。
+   - ユーザーアカウント制御（UAC）の昇格ダイアログで「**はい**」を選択すると、インストーラー（`install.ps1`）が展開ファイルおよびインストール先へ自動で `Unblock-File` を適用したうえで、`C:\Program Files\Mokz` への配置・x64/x86 TSF DLL 登録・常駐変換サーバー起動までを一括で行います。
+3. 完了後、タスクバーの言語切替または **`Win + Space`** で **Mokz Japanese IME** を選択すると利用できます。
+4. **アンインストールする場合**: 展開フォルダ内の `uninstall.bat` をダブルクリックします（学習履歴は `%LOCALAPPDATA%\Mokz` に保持されます）。
+
+### Linux
+
+#### Ubuntu / Debian 系（`.deb` パッケージ）
+
+[Releases](https://github.com/kuwafu/mokz/releases) から `fcitx5-mokz_1.1.1_amd64.deb` をダウンロードしてインストールします（`/usr/lib/x86_64-linux-gnu/fcitx5/` および `/usr/share/fcitx5/` に配置されます）。
 
 ```bash
-# 実行時依存
-sudo dnf install fcitx5 fcitx5-configtool
-
-# ソースビルド用依存
-sudo dnf install gcc-c++ cmake make pkgconf-pkg-config fcitx5-devel
+sudo apt install ./fcitx5-mokz_1.1.1_amd64.deb
 ```
 
-#### Ubuntu / Debian
+手元のリリースアーカイブやローカルビルド成果物から `.deb` を生成することもできます：
 
 ```bash
-# 実行時依存
-sudo apt update && sudo apt install fcitx5 fcitx5-config-qt
+# リリースアーカイブから生成
+./packaging/deb/build-deb.sh --archive /path/to/fcitx5-mokz-v1.1.1-x86_64.tar.gz
 
-# ソースビルド用依存
-sudo apt update && sudo apt install build-essential cmake pkg-config libfcitx5core-dev
-```
-
-#### Arch Linux
-
-```bash
-# 実行時依存
-sudo pacman -S fcitx5 fcitx5-configtool
-
-# ソースビルド用依存
-sudo pacman -S base-devel cmake pkgconf fcitx5
-```
-
-## ディストロ別 パッケージ利用手順
-
-### Arch Linux (`PKGBUILD`)
-
-`packaging/arch/PKGBUILD` (`fcitx5-mokz-bin`) を使用して、GitHub Releases のビルド済みアーカイブからパッケージを作成・インストールできます（`/usr/lib/fcitx5/` および `/usr/share/fcitx5/` に配置されます）。
-
-```bash
-cd packaging/arch
-makepkg -si
-```
-
-### Debian / Ubuntu (`.deb` パッケージ)
-
-`packaging/deb/build-deb.sh` を使用して、v1.1.0 のリリースアーカイブ（またはローカルのビルド成果物）から `.deb` パッケージを生成できます（`/usr/lib/x86_64-linux-gnu/fcitx5/` および `/usr/share/fcitx5/` に配置されます）。
-
-```bash
-# リリースアーカイブから .deb を生成してインストール
-./packaging/deb/build-deb.sh
-sudo apt install ./fcitx5-mokz_1.1.0_amd64.deb
-```
-
-手元のリリースアーカイブやローカルビルド成果物を使う場合は以下のようにオプションを指定できます。
-
-```bash
-# ダウンロード済みアーカイブを指定する場合
-./packaging/deb/build-deb.sh --archive /path/to/fcitx5-mokz-v1.1.0-x86_64.tar.gz
-
-# ローカルビルド成果物から生成する場合
+# ローカルビルド成果物から生成
 ./packaging/deb/build-deb.sh --from-build --build-dir ./build --data-dir /usr/share/fcitx5/mokz
 ```
 
-### Fedora
+#### Arch Linux 系（`PKGBUILD`）
 
-[Releases](https://github.com/kuwafu/mokz/releases) の `fcitx5-mokz-v1.1.0-x86_64.tar.gz` を展開し、`sudo ./install.sh` を実行すると `/usr/lib64/fcitx5/` を自動判別して配置されます。ソースからビルドしてインストールする場合は、以下のようにアドオン配置先を指定してください。
+同梱の [`packaging/arch/PKGBUILD`](packaging/arch/PKGBUILD)（`fcitx5-mokz-bin`）を使用してパッケージを作成・インストールできます（`/usr/lib/fcitx5/` および `/usr/share/fcitx5/` に配置されます）。
 
 ```bash
-cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr -DFCITX5_INSTALL_ADDON_DIR=lib64/fcitx5
-cmake --build build -j$(nproc)
+git clone https://github.com/kuwafu/mokz.git
+cd mokz/packaging/arch
+makepkg -si
+```
+
+#### 汎用バイナリアーカイブ（Fedora / Ubuntu / Arch 共通 / x86_64）
+
+[Releases](https://github.com/kuwafu/mokz/releases) から `fcitx5-mokz-v1.1.1-x86_64.tar.gz` をダウンロードして実行します（`/usr/lib64/fcitx5/` や `/usr/lib/x86_64-linux-gnu/fcitx5/` 等を自動判別して配置します）。
+
+```bash
+F=$(find . ~/Downloads ~/ダウンロード -maxdepth 1 -name "fcitx5-mokz-v1.1.1-x86_64.tar.gz" 2>/dev/null | head -n1) && \
+tar -xzf "$F" && \
+cd fcitx5-mokz-v1.1.1-x86_64 && \
+sudo ./install.sh
+```
+
+> **Note:** インストール後の反映は、X11 環境では `fcitx5 -r -d`、Wayland 環境（KDE Plasma 6 / GNOME / Hyprland 等）では**ログアウト → 再ログイン**を推奨します。反映後、Fcitx5 の設定画面（`fcitx5-configtool` 等）から **Mokz** を入力メソッドに追加してください。
+
+#### ディストロ別 依存パッケージ
+
+| ディストリビューション | 実行時依存パッケージ | ソースビルド用依存パッケージ |
+| --- | --- | --- |
+| **Ubuntu / Debian** | `fcitx5` (`fcitx5-config-qt`) | `build-essential`, `cmake`, `pkg-config`, `libfcitx5core-dev` |
+| **Fedora** | `fcitx5` (`fcitx5-configtool`) | `gcc-c++`, `cmake`, `make`, `pkgconf-pkg-config`, `fcitx5-devel` |
+| **Arch Linux** | `fcitx5` (`fcitx5-configtool`) | `base-devel`, `cmake`, `pkgconf`, `fcitx5` |
+
+---
+
+## 主な機能・操作キーバインド
+
+- **高精度な連文節変換・予測候補・単漢字変換**:
+  - 1 回目の `Space` で自動文節区切り変換を開始し、`Tab` / `↓` の予測候補選択と分離。
+  - 単一文節・連文節・送り仮名除外語幹（例: `ちい` → `小`、`うつく` → `美`）を含む **3,726 読みの単漢字変換候補**を標準搭載。
+  - 1 文字目の未確定子音（例: `k`）からの前方一致リアルタイム予測、および単一単語変換時の辞書全展開（最大 200 件・重複排除）に対応。
+- **`Shift + 大文字` による一時英語入力モード（MS-IME 準拠）**:
+  - 入力中・変換中・予測選択中のいずれからでも、`Shift + 英字 (A-Z)` を入力すると**直前の未確定日本語文を確定せずそのまま保持**し、IME を一時英語入力モードへ切り替えます（Windows タスクバー表示も「A」へ連動）。
+  - 確定されるまで半角英数字・半角スペース・記号をそのまま入力でき、`Enter` で確定した瞬間に自動で日本語入力（「あ」）へ復帰します。
+- **未確定状態を維持したままの「半角/全角」切替**:
+  - 確定前に `半角/全角`（または US 配列の `Alt + \``）を押しても未確定コンポジションを破棄・強制確定せず、そのまま英数入力⇔かな入力をシームレスに切り替えられます。
+
+| キー | 動作 |
+| --- | --- |
+| `Space` | 自動文節区切り変換を開始（変換中は次候補へ移動） |
+| `Tab` / `Shift + Tab` | 予測候補リストの選択移動（前候補・次候補） |
+| `←` / `→` | 入力中はカーソル移動、変換中は縦棒キャレットを末尾に保ったまま文節選択移動 |
+| `Shift + ←` / `Shift + →` | 変換中のフォーカス文節境界を手動伸縮（後続のみ局所再分割） |
+| `↑` / `↓` / `PageUp` / `PageDown` | 候補の選択移動・ページ切り替え |
+| `1` 〜 `9`（候補選択中） | 現在ページ内の候補を番号で即時確定 |
+| `Enter` | 確定（一時英語入力モード中なら確定と同時に日本語入力へ自動復帰） |
+| `BackSpace`（変換・予測選択中） | 表示中の変換テキストの末尾 1 文字を削除してその場で確定 |
+| `Shift + 英字 (A-Z)` | 未確定日本語を保持したまま一時英語入力モードへ切替 |
+| `半角/全角` / `Alt + \`` | 未確定コンポジションを保持したまま日本語（あ）⇔ 英数（A）切替 |
+| `F6` / `F7` / `F8` / `F9` / `F10` | ひらがな / 全角カタカナ / 半角カタカナ / 全角英数 / 半角英数へ変換 |
+| `Ctrl + D` / `Shift + BackSpace` / `Shift + Delete` | 選択中の学習履歴候補を削除 |
+| `Escape` | 変換キャンセル／未確定入力の取り消し |
+
+---
+
+## アーキテクチャ
+
+共通コアと各プラットフォームフロントエンドを疎結合に分離したモノレポ構成を採用しています。
+
+```text
+mokz/
+├── core/                       # OS・UI 非依存の純粋 C++20 共通コア (mokz_core)
+│   ├── include/mokz/           #   RomajiConverter, MokzSession, CandidateBuilder, SingleKanjiDict, ViterbiEngine, HistoryManager
+│   └── src/                    #   セッション状態機械・組み込み単漢字辞書・POSIX/Win32 パス抽象化
+├── third_party/
+│   ├── hp-ime/                 # ゼロコピー mmap・Stage1 (MARISA + 4-gram KenLM)・Stage2 (INT8 GRU + SIMD TU 分離)
+│   └── marisa/                 # marisa-trie (静的リンク)
+├── frontends/
+│   ├── fcitx5/                 # Linux Fcitx5 アドオン (libmokz.so)
+│   └── windows/                # Windows Out-of-Process 構成
+│       ├── ipc/                #   Named Pipe バイナリ IPC (AppContainer SDDL・二段認証・タイムアウト/CB)
+│       ├── server/             #   常駐変換サーバー mokz_server.exe (x64, 接続別 EngineWorkspace 並列変換)
+│       ├── tsf/                #   薄い TSF TIP DLL (mokz_tsf_x64.dll / mokz_tsf_x86.dll, コア非リンク)
+│       └── cli/                #   IPC 診断・E2E・並列ストレステスト用 CLI (mokz_ipc_cli.exe)
+├── dict_tools/                 # 辞書統合スクリプト (Mozc + single_kanji.tsv + SKK)
+├── packaging/                  # Windows ZIP インストーラー / .deb / Arch PKGBUILD / Linux install.sh
+└── tests/                      # 外部依存ゼロの CTest 単体・並列・IPC・TSF ロジックテスト群
+```
+
+Windows 版では、ホストアプリへロードされる TSF TIP DLL（`mokz_tsf_x64.dll` / `mokz_tsf_x86.dll`）から変換エンジンと巨大辞書を完全に分離し、単一の 64bit 常駐プロセス（`mokz_server.exe`）へ Named Pipe IPC で委譲しています。これにより、32bit アプリの仮想空間圧迫やクラッシュ波及を防ぎつつ、Windows 11 AppContainer（新メモ帳・Edge 等）でも安定して動作します。詳細は [`docs/WINDOWS_PORT.md`](docs/WINDOWS_PORT.md) を参照してください。
+
+---
+
+## ソースからのビルド方法
+
+### Linux（Fcitx5 アドオン + CTest）
+
+```bash
+git clone https://github.com/kuwafu/mokz.git
+cd mokz
+
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr
+cmake --build build -j"$(nproc)"
+ctest --test-dir build --output-on-failure
 sudo cmake --install build
 ```
 
-> **Note:** インストール後の反映は X11 環境では `fcitx5 -r -d`、Wayland 環境（KDE Plasma / GNOME 等）ではログアウト後の再ログインを推奨します。
+> **Fedora 等（`lib64` 環境）の場合**: `-DFCITX5_INSTALL_ADDON_DIR=lib64/fcitx5` を指定して configure してください。
+
+### Windows 10 / 11（MSVC x64 + x86 TSF + CTest）
+
+Visual Studio 2022（C++ デスクトップ開発ワークロード + CMake）環境で、付属の `CMakePresets.json` を利用して x64 全体および x86 TSF DLL をビルドできます。
+
+```powershell
+git clone https://github.com/kuwafu/mokz.git
+cd mokz
+
+# 1. Windows x64 Release (Core + IPC + Server + CLI + TSF x64 + 全 7 CTest)
+cmake --preset win-x64-release
+cmake --build --preset win-x64-release
+ctest --preset win-x64-release -V
+
+# 2. Windows x86 Release (IPC + CLI + TSF x86 + IPC/TSF CTest 2 件)
+cmake --preset win-x86-tsf-release
+cmake --build --preset win-x86-tsf-release
+ctest --preset win-x86-tsf-release -V
+```
+
+---
 
 ## ライセンス
 
-`LICENSE` および `THIRD_PARTY_LICENSES.md` を参照してください。
+[`LICENSE`](LICENSE) および [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md) を参照してください。

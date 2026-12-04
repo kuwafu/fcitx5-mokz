@@ -10,8 +10,8 @@
 
 ## インストール方法
 
-    tar -xzf fcitx5-mokz-v1.1.0-x86_64.tar.gz
-    cd fcitx5-mokz-v1.1.0-x86_64
+    tar -xzf fcitx5-mokz-v1.1.1-x86_64.tar.gz
+    cd fcitx5-mokz-v1.1.1-x86_64
     sudo ./install.sh
     fcitx5 -r -d
 
@@ -20,7 +20,7 @@
 ## 主な操作仕様
 - Space / Tab: 変換候補の展開・選択移動
 - Enter: 確定
-- Shift + 英字: ローマ字変換をバイパスして半角大文字を直接入力
+- Shift + 英字: 直前の未確定日本語を保持したまま一時英語入力モードへ切替（確定時に自動で日本語入力へ復帰）
 - 変換中の BackSpace: 表示中の変換テキストの末尾1文字を削除して即確定
 
 ## アンインストール方法
