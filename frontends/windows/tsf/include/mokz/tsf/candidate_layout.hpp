@@ -52,6 +52,156 @@ inline constexpr CandidatePageInfo computeCandidatePage(
     return info;
 }
 
+// Issue #15: MS-IME 準拠の複数列グリッドレイアウト（最大横 4 列 × 縦 9 行）
+struct CandidateGridLayout {
+    bool          expanded       = false; // 複数列グリッド展開中か
+    std::uint32_t gridStart      = 0;     // 現在グリッド先頭のグローバルインデックス
+    std::uint32_t gridEnd        = 0;     // 現在グリッド末尾（排他）のグローバルインデックス
+    std::uint32_t columns        = 1;     // 表示列数 (1..4)
+    std::uint32_t rows           = 0;     // 表示行数 (1..9)
+    std::uint32_t rowsPerColumn  = 9;     // 1 列あたりの最大行数
+    std::uint32_t activeCol      = 0;     // 選択中セルの列 (0..columns-1)
+    std::uint32_t activeRow      = 0;     // 選択中セルの行 (0..rows-1)
+    std::uint32_t selectedLocal  = 0;     // gridStart からの相対インデックス
+    std::uint32_t pageNumber     = 1;     // 列単位ページ番号 (1..totalPages)
+    std::uint32_t totalPages     = 1;     // 全列ページ数 (ceil(totalItems / rowsPerColumn))
+};
+
+inline constexpr bool isCandidateGridExpanded(
+    std::uint32_t totalItems,
+    std::uint32_t selectedIndex,
+    std::uint32_t rowsPerColumn = 9u,
+    bool forceExpanded = false) noexcept {
+    const std::uint32_t safeRows = rowsPerColumn > 0 ? rowsPerColumn : 9u;
+    if (totalItems <= safeRows) {
+        return false;
+    }
+    if (forceExpanded) {
+        return true;
+    }
+    const std::uint32_t sel = (std::min)(selectedIndex, totalItems - 1u);
+    return sel >= safeRows;
+}
+
+inline constexpr std::uint32_t computeCandidateGridColumnMove(
+    std::uint32_t totalItems,
+    std::uint32_t selectedIndex,
+    bool moveRight,
+    std::uint32_t rowsPerColumn = 9u) noexcept {
+    if (totalItems == 0) {
+        return 0u;
+    }
+    const std::uint32_t safeRows = rowsPerColumn > 0 ? rowsPerColumn : 9u;
+    const std::uint32_t sel      = (std::min)(selectedIndex, totalItems - 1u);
+    if (moveRight) {
+        return (sel + safeRows < totalItems) ? (sel + safeRows) : (totalItems - 1u);
+    }
+    return (sel >= safeRows) ? (sel - safeRows) : 0u;
+}
+
+inline constexpr CandidateGridLayout computeCandidateGridLayout(
+    std::uint32_t totalItems,
+    std::uint32_t selectedIndex,
+    std::uint32_t rowsPerColumn = 9u,
+    std::uint32_t maxColumns = 4u,
+    bool forceExpanded = false) noexcept {
+
+    CandidateGridLayout out{};
+    if (totalItems == 0) {
+        return out;
+    }
+
+    const std::uint32_t safeRows = rowsPerColumn > 0 ? rowsPerColumn : 9u;
+    const std::uint32_t safeCols = maxColumns > 0 ? maxColumns : 4u;
+    const std::uint32_t sel      = (std::min)(selectedIndex, totalItems - 1u);
+
+    out.rowsPerColumn = safeRows;
+    out.pageNumber    = (sel / safeRows) + 1u;
+    out.totalPages    = (totalItems + safeRows - 1u) / safeRows;
+
+    if (!isCandidateGridExpanded(totalItems, sel, safeRows, forceExpanded)) {
+        out.expanded      = false;
+        out.gridStart     = 0u;
+        out.gridEnd       = (std::min)(safeRows, totalItems);
+        out.columns       = 1u;
+        out.rows          = out.gridEnd - out.gridStart;
+        out.activeCol     = 0u;
+        out.activeRow     = sel;
+        out.selectedLocal = sel;
+        return out;
+    }
+
+    const std::uint32_t gridCap   = safeRows * safeCols;
+    const std::uint32_t gridIndex = sel / gridCap;
+    const std::uint32_t start     = gridIndex * gridCap;
+    const std::uint32_t end       = (std::min)(start + gridCap, totalItems);
+    const std::uint32_t count     = end - start;
+    const std::uint32_t cols      = (std::min)(safeCols, (count + safeRows - 1u) / safeRows);
+    const std::uint32_t localSel  = sel - start;
+
+    out.expanded      = true;
+    out.gridStart     = start;
+    out.gridEnd       = end;
+    out.columns       = cols;
+    out.rows          = (std::min)(safeRows, count);
+    out.activeCol     = localSel / safeRows;
+    out.activeRow     = localSel % safeRows;
+    out.selectedLocal = localSel;
+    return out;
+}
+
+// Issue #15: 1列表示と複数列グリッド表示それぞれのコンパクト幅計算
+struct CandidatePopupDimensions {
+    std::int32_t colWidth    = 0;
+    std::int32_t popupWidth  = 0;
+    std::int32_t popupHeight = 0;
+};
+
+struct CandidateWindowStyleMetrics {
+    std::int32_t padding       = 4;
+    std::int32_t rowHeight     = 25;
+    std::int32_t footerHeight  = 18;
+    std::int32_t minSingleColW = 140; // 1列表示時の最小列幅（フッター収容）
+    std::int32_t maxSingleColW = 420; // 1列表示時の最大列幅
+    std::int32_t minGridColW   = 80;  // 複数列(2..4列)表示時の1列最小幅（コンパクト 80px）
+    std::int32_t maxGridColW   = 180; // 複数列表示時の1列最大幅
+    std::int32_t minGridWinW   = 220; // 複数列表示時の全体最小ウィンドウ幅（フッター収容）
+    std::int32_t cellChromeW   = 38;  // セル内の左右マージン＋番号ラベル＋余白合計
+    std::int32_t footerPadW    = 20;  // フッターの左右余白合計
+};
+
+inline constexpr CandidatePopupDimensions computeCandidatePopupDimensions(
+    std::uint32_t columns,
+    std::uint32_t rows,
+    std::int32_t maxTextWidth,
+    std::int32_t footerTextWidth,
+    const CandidateWindowStyleMetrics& m = CandidateWindowStyleMetrics{}) noexcept {
+
+    const std::uint32_t safeCols = columns > 0 ? columns : 1u;
+    const std::int32_t  safeText = maxTextWidth > 0 ? maxTextWidth : 0;
+    const std::int32_t  safeFoot = footerTextWidth > 0 ? footerTextWidth : 0;
+
+    const std::int32_t itemsReqW  = m.cellChromeW + safeText;
+    const std::int32_t footerReqW = m.padding * 2 + safeFoot + m.footerPadW;
+
+    std::int32_t colW   = 0;
+    std::int32_t popupW = 0;
+    if (safeCols == 1u) {
+        colW   = std::clamp(itemsReqW, m.minSingleColW, m.maxSingleColW);
+        popupW = (std::max)(colW, footerReqW);
+        colW   = popupW;
+    } else {
+        const std::int32_t baseColW = std::clamp(itemsReqW, m.minGridColW, m.maxGridColW);
+        const std::int32_t minWinW  = (std::max)(m.minGridWinW, footerReqW);
+        popupW = (std::max)(baseColW * static_cast<std::int32_t>(safeCols), minWinW);
+        colW   = popupW / static_cast<std::int32_t>(safeCols);
+    }
+
+    const std::int32_t popupH =
+        m.padding * 2 + static_cast<std::int32_t>(rows) * m.rowHeight + m.footerHeight;
+    return CandidatePopupDimensions{colW, popupW, popupH};
+}
+
 // キャレット／変換範囲矩形 targetRect の直下へ (popupWidth x popupHeight) を配置し、
 // 下端が workArea.bottom を超える場合は上側へ反転した上で workArea 内へクランプする。
 inline constexpr PopupPosition computeCandidatePopupPosition(

@@ -267,12 +267,14 @@ void CandidateWindow::computeLayoutAndPosition(const RECT& targetRect, int dpiY)
     rowHeight_    = scaleByDpi(25, dpiY);
     footerHeight_ = scaleByDpi(18, dpiY);
 
-    const int minWidth      = scaleByDpi(130, dpiY);
-    const int maxWidth      = scaleByDpi(420, dpiY);
-    const int rowMarginX    = scaleByDpi(4, dpiY);
-    const int accentAndGap  = scaleByDpi(8, dpiY);
-    const int idxColW       = scaleByDpi(18, dpiY);
-    const int rightPad      = scaleByDpi(12, dpiY);
+    const int rowMarginX   = scaleByDpi(3, dpiY);
+    const int idxStartX    = scaleByDpi(6, dpiY);
+    const int idxColW      = scaleByDpi(16, dpiY);
+    const int idxGap       = scaleByDpi(2, dpiY);
+    const int textRightPad = scaleByDpi(8, dpiY);
+
+    const std::uint32_t cols = gridLayout_.columns > 0 ? gridLayout_.columns : 1u;
+    const std::uint32_t rows = gridLayout_.rows > 0 ? gridLayout_.rows : static_cast<std::uint32_t>(pageItems_.size());
 
     int maxTextWidth = 0;
     int footerWidth  = 0;
@@ -301,10 +303,23 @@ void CandidateWindow::computeLayoutAndPosition(const RECT& targetRect, int dpiY)
         ::ReleaseDC(hwnd_, hdc);
     }
 
-    const int itemsReqW  = rowMarginX * 2 + accentAndGap + idxColW + maxTextWidth + rightPad;
-    const int footerReqW = padding_ * 2 + footerWidth + scaleByDpi(12, dpiY);
-    popupWidth_          = std::clamp((std::max)(itemsReqW, footerReqW), minWidth, maxWidth);
-    popupHeight_         = padding_ * 2 + static_cast<int>(pageItems_.size()) * rowHeight_ + footerHeight_;
+    CandidateWindowStyleMetrics metrics;
+    metrics.padding       = padding_;
+    metrics.rowHeight     = rowHeight_;
+    metrics.footerHeight  = footerHeight_;
+    metrics.minSingleColW = scaleByDpi(140, dpiY);
+    metrics.maxSingleColW = scaleByDpi(420, dpiY);
+    metrics.minGridColW   = scaleByDpi(80, dpiY);
+    metrics.maxGridColW   = scaleByDpi(180, dpiY);
+    metrics.minGridWinW   = scaleByDpi(220, dpiY);
+    metrics.cellChromeW   = rowMarginX * 2 + idxStartX + idxColW + idxGap + textRightPad;
+    metrics.footerPadW    = scaleByDpi(20, dpiY);
+
+    const CandidatePopupDimensions dims =
+        computeCandidatePopupDimensions(cols, rows, maxTextWidth, footerWidth, metrics);
+    colWidth_    = dims.colWidth;
+    popupWidth_  = dims.popupWidth;
+    popupHeight_ = dims.popupHeight;
 
     // モニター作業領域へクランプして配置
     RECT workRect{0, 0, ::GetSystemMetrics(SM_CXSCREEN), ::GetSystemMetrics(SM_CYSCREEN)};
@@ -334,23 +349,24 @@ void CandidateWindow::computeLayoutAndPosition(const RECT& targetRect, int dpiY)
 
 void CandidateWindow::show(const ipc::CandidateList& candidates,
                            const RECT& targetRect,
-                           HWND ownerHint) {
+                           HWND ownerHint,
+                           bool forceGrid) {
     if (!candidates.visible || candidates.items.empty()) {
         hide();
         return;
     }
 
     const std::uint32_t total = static_cast<std::uint32_t>(candidates.items.size());
-    const CandidatePageInfo page = computeCandidatePage(total, candidates.selectedIndex, candidates.pageSize);
+    gridLayout_               = computeCandidateGridLayout(total, candidates.selectedIndex, candidates.pageSize, 4u, forceGrid);
 
-    pageStart_     = page.pageStart;
-    selectedLocal_ = page.selectedLocal;
-    pageNumber_    = page.pageNumber;
-    totalPages_    = page.totalPages;
+    pageStart_     = gridLayout_.gridStart;
+    selectedLocal_ = gridLayout_.selectedLocal;
+    pageNumber_    = gridLayout_.pageNumber;
+    totalPages_    = gridLayout_.totalPages;
 
     pageItems_.clear();
-    pageItems_.reserve(page.pageEnd - page.pageStart);
-    for (std::uint32_t i = page.pageStart; i < page.pageEnd; ++i) {
+    pageItems_.reserve(gridLayout_.gridEnd - gridLayout_.gridStart);
+    for (std::uint32_t i = gridLayout_.gridStart; i < gridLayout_.gridEnd; ++i) {
         pageItems_.push_back(ipc::utf8ToWide(candidates.items[i]));
     }
     hoverRow_ = -1;
@@ -399,10 +415,15 @@ void CandidateWindow::destroy() noexcept {
 int CandidateWindow::hitTestRow(int x, int y) const noexcept {
     if (x < 0 || x >= popupWidth_) return -1;
     const int relY = y - padding_;
-    if (relY < 0 || rowHeight_ <= 0) return -1;
-    const int row = relY / rowHeight_;
-    if (row < 0 || row >= static_cast<int>(pageItems_.size())) return -1;
-    return row;
+    if (relY < 0 || rowHeight_ <= 0 || colWidth_ <= 0) return -1;
+    const int row  = relY / rowHeight_;
+    const int rows = static_cast<int>(gridLayout_.rows);
+    const int cols = static_cast<int>(gridLayout_.columns > 0 ? gridLayout_.columns : 1u);
+    if (row < 0 || row >= rows) return -1;
+    const int col = (cols > 1) ? std::clamp(x / colWidth_, 0, cols - 1) : 0;
+    const int idx = col * static_cast<int>(gridLayout_.rowsPerColumn) + row;
+    if (idx < 0 || idx >= static_cast<int>(pageItems_.size())) return -1;
+    return idx;
 }
 
 void CandidateWindow::paint(HDC hdc) noexcept {
@@ -432,22 +453,44 @@ void CandidateWindow::paint(HDC hdc) noexcept {
     HGDIOBJ oldFont = font_ ? ::SelectObject(memDc, font_) : nullptr;
 
     const int dpiY         = fontDpiY_ > 0 ? fontDpiY_ : 96;
-    const int rowMarginX   = scaleByDpi(4, dpiY);
+    const int rowMarginX   = scaleByDpi(3, dpiY);
     const int rowInsetY    = (std::max)(1, scaleByDpi(1, dpiY));
     const int pillDiameter = scaleByDpi(8, dpiY);
     const int barW         = (std::max)(2, scaleByDpi(3, dpiY));
     const int barMarginX   = scaleByDpi(2, dpiY);
     const int barInsetY    = scaleByDpi(4, dpiY);
-    const int idxStartX    = scaleByDpi(8, dpiY);
-    const int idxColW      = scaleByDpi(18, dpiY);
-    const int textRightPad = scaleByDpi(10, dpiY);
+    const int idxStartX    = scaleByDpi(6, dpiY);
+    const int idxColW      = scaleByDpi(16, dpiY);
+    const int textRightPad = scaleByDpi(8, dpiY);
+
+    const std::uint32_t cols       = gridLayout_.columns > 0 ? gridLayout_.columns : 1u;
+    const std::uint32_t rowsPerCol = gridLayout_.rowsPerColumn > 0 ? gridLayout_.rowsPerColumn : 9u;
+    const int           actualColW = (cols > 1u) ? (w / static_cast<int>(cols)) : w;
+
+    // 複数列グリッド時は列区切り線を描画
+    if (cols > 1u) {
+        HPEN colPen = ::CreatePen(PS_SOLID, 1, pal.divider);
+        HGDIOBJ oldColPen = ::SelectObject(memDc, colPen);
+        for (std::uint32_t c = 1u; c < cols; ++c) {
+            const int xDiv = static_cast<int>(c) * actualColW;
+            ::MoveToEx(memDc, xDiv, padding_, nullptr);
+            ::LineTo(memDc, xDiv, h - footerHeight_ - 1);
+        }
+        ::SelectObject(memDc, oldColPen);
+        ::DeleteObject(colPen);
+    }
 
     for (std::size_t i = 0; i < pageItems_.size(); ++i) {
-        const int y0 = padding_ + static_cast<int>(i) * rowHeight_;
-        RECT rowRc{rowMarginX, y0 + rowInsetY, w - rowMarginX, y0 + rowHeight_ - rowInsetY};
+        const std::uint32_t col = static_cast<std::uint32_t>(i) / rowsPerCol;
+        const std::uint32_t row = static_cast<std::uint32_t>(i) % rowsPerCol;
+        const int x0 = static_cast<int>(col) * actualColW;
+        const int x1 = (col + 1u == cols) ? w : (x0 + actualColW);
+        const int y0 = padding_ + static_cast<int>(row) * rowHeight_;
+        RECT rowRc{x0 + rowMarginX, y0 + rowInsetY, x1 - rowMarginX, y0 + rowHeight_ - rowInsetY};
 
-        const bool isSelected = (static_cast<std::uint32_t>(i) == selectedLocal_);
-        const bool isHovered  = (static_cast<int>(i) == hoverRow_ && !isSelected);
+        const bool isSelected  = (static_cast<std::uint32_t>(i) == selectedLocal_);
+        const bool isHovered   = (static_cast<int>(i) == hoverRow_ && !isSelected);
+        const bool isActiveCol = (col == gridLayout_.activeCol);
 
         if (isSelected) {
             drawRoundedFilledRect(memDc, rowRc, pillDiameter, pal.selBg);
@@ -463,17 +506,21 @@ void CandidateWindow::paint(HDC hdc) noexcept {
             drawRoundedFilledRect(memDc, rowRc, pillDiameter, pal.hoverBg);
         }
 
-        // 番号ラベル (ピリオドなしの 1..9, Segoe UI 11px)
-        if (indexFont_ != nullptr) ::SelectObject(memDc, indexFont_);
-        const std::wstring idxLabel = std::to_wstring(i + 1);
+        // Issue #15: 現在選択中の列 (activeCol) の行のみ 1..9 の番号ラベルを付与
         RECT idxRc{rowRc.left + idxStartX, rowRc.top, rowRc.left + idxStartX + idxColW, rowRc.bottom};
-        ::SetTextColor(memDc, isSelected ? pal.selIndexText : pal.indexText);
-        ::DrawTextW(memDc, idxLabel.c_str(), static_cast<int>(idxLabel.size()), &idxRc,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        if (isActiveCol) {
+            if (indexFont_ != nullptr) ::SelectObject(memDc, indexFont_);
+            const std::wstring idxLabel = std::to_wstring(row + 1u);
+            ::SetTextColor(memDc, isSelected ? pal.selIndexText : pal.indexText);
+            ::DrawTextW(memDc, idxLabel.c_str(), static_cast<int>(idxLabel.size()), &idxRc,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        }
 
         // 候補文字列 (Yu Gothic UI 14px)
         if (font_ != nullptr) ::SelectObject(memDc, font_);
-        RECT textRc{idxRc.right + scaleByDpi(2, dpiY), rowRc.top, rowRc.right - textRightPad, rowRc.bottom};
+        const int textLeft = isActiveCol ? (idxRc.right + scaleByDpi(2, dpiY))
+                                         : (rowRc.left + idxStartX);
+        RECT textRc{textLeft, rowRc.top, rowRc.right - textRightPad, rowRc.bottom};
         ::SetTextColor(memDc, isSelected ? pal.selText : pal.text);
         ::DrawTextW(memDc, pageItems_[i].c_str(), static_cast<int>(pageItems_[i].size()), &textRc,
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);

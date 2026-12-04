@@ -7,6 +7,7 @@
 
 #include "mokz/ipc/messages.hpp"
 #include "mokz/tsf/candidate_layout.hpp"
+#include "mokz/tsf/candidate_layout.hpp"
 #include "tsf_compat.hpp"
 
 #include <cstdint>
@@ -29,7 +30,10 @@ public:
     void setSelectCallback(SelectCallback cb);
 
     // 候補一覧とターゲット矩形を更新して表示（未作成なら遅延 CreateWindowExW）
-    void show(const ipc::CandidateList& candidates, const RECT& targetRect, HWND ownerHint = nullptr);
+    void show(const ipc::CandidateList& candidates,
+              const RECT& targetRect,
+              HWND ownerHint = nullptr,
+              bool forceGrid = false);
 
     void hide() noexcept;
     void destroy() noexcept;
@@ -61,6 +65,7 @@ private:
     std::uint32_t              selectedLocal_ = 0;
     std::uint32_t              pageNumber_    = 1;
     std::uint32_t              totalPages_    = 1;
+    CandidateGridLayout        gridLayout_{};
     std::vector<std::wstring>  pageItems_;
     int                        hoverRow_      = -1;
     bool                       trackingMouse_ = false;
@@ -69,7 +74,8 @@ private:
     int padding_      = 4;
     int rowHeight_    = 25;
     int footerHeight_ = 18;
-    int popupWidth_   = 130;
+    int colWidth_     = 140;
+    int popupWidth_   = 140;
     int popupHeight_  = 60;
 
     SelectCallback selectCallback_;

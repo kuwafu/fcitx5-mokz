@@ -66,7 +66,8 @@ enum KeyModifierBits : std::uint8_t {
     kModShift     = 1u << 0,
     kModCtrl      = 1u << 1,
     kModAlt       = 1u << 2,
-    kModKnownMask = kModShift | kModCtrl | kModAlt,
+    kModTab       = 1u << 3, // Tab 同時押し（Issue #14: Tab+1..9 候補選択用）
+    kModKnownMask = kModShift | kModCtrl | kModAlt | kModTab,
 };
 
 struct KeyEvent {

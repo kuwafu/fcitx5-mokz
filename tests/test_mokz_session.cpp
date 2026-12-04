@@ -1,8 +1,11 @@
 #include "test_framework.hpp"
 
 #include "mokz/engine_runtime.hpp"
+#include "mokz/nlp/en_jp_splitter.hpp"
 #include "mokz/nlp/single_kanji_dict.hpp"
+#include "mokz/nlp/viterbi.hpp"
 #include "mokz/platform/storage_paths.hpp"
+#include "mokz/session/candidate_builder.hpp"
 #include "mokz/session/mokz_session.hpp"
 #include <dict_format.hpp>
 #include <kenlm4_format.hpp>
@@ -797,15 +800,24 @@ MOKZ_TEST(FirstConsonantPredictionAndExactFullDump) {
     EXPECT_EQ(out.candidates.selectedIndex, 9);
     (void)session.reset();
 
-    // 2. 単漢字・単一単語 "こう" 変換時の辞書大放出 (150〜200件, 重複なし)
+    // 2. Issue #15: 単一単語 "こう" 変換時は通常候補をコンパクトに保ち、末尾に「単漢字...」枠を配置すること
     for (char c : std::string("kou")) {
         EXPECT_TRUE(session.handleKeyEvent(asciiKey(c)).consumed);
     }
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
     EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
     EXPECT_EQ(out.preeditSegments.size(), size_t{1});
-    EXPECT_TRUE(out.candidates.items.size() >= 150);
-    EXPECT_TRUE(out.candidates.items.size() <= 200);
+    EXPECT_TRUE(out.candidates.items.size() <= 45);
+    EXPECT_FALSE(out.candidates.items.empty());
+    EXPECT_EQ(out.candidates.items.back(), std::string(mokz::CandidateBuilder::kSingleKanjiTriggerLabel));
+    EXPECT_TRUE(hasNoDuplicates(out.candidates.items));
+    // 「単漢字...」を選択確定すると単漢字一覧へ展開されること
+    const int triggerIdx = static_cast<int>(out.candidates.items.size()) - 1;
+    out = session.selectCandidate(triggerIdx);
+    EXPECT_TRUE(out.consumed);
+    EXPECT_TRUE(out.committedText.empty());
+    EXPECT_TRUE(out.hasComposition);
+    EXPECT_TRUE(out.candidates.items.size() >= 20);
     EXPECT_TRUE(hasNoDuplicates(out.candidates.items));
     (void)session.reset();
 
@@ -994,12 +1006,19 @@ MOKZ_TEST(Issue5SessionConsecutiveConsonantBackspaceAndIssue7SingleKanji) {
     EXPECT_TRUE(std::find(aKanji.begin(), aKanji.end(), "亜") != aKanji.end());
     EXPECT_TRUE(std::find(aKanji.begin(), aKanji.end(), "阿") != aKanji.end());
 
-    // 送り仮名除外の訓読み語幹 ("ちい" -> "小", "うつく" -> "美") が単漢字候補に出ること
+    // Issue #7 + #15: 送り仮名除外の訓読み語幹 ("ちい" -> "小", "うつく" -> "美") は
+    // 通常候補末尾の「単漢字...」枠を展開することで単漢字候補に出ること
     for (char c : std::string("chii")) {
         EXPECT_TRUE(session.handleKeyEvent(asciiKey(c)).consumed);
     }
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
     EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+    EXPECT_FALSE(out.candidates.items.empty());
+    EXPECT_EQ(out.candidates.items.back(), std::string(mokz::CandidateBuilder::kSingleKanjiTriggerLabel));
+    EXPECT_TRUE(std::find(out.candidates.items.begin(), out.candidates.items.end(), "小") ==
+                out.candidates.items.end());
+    out = session.selectCandidate(static_cast<int>(out.candidates.items.size()) - 1);
+    EXPECT_TRUE(out.committedText.empty());
     EXPECT_TRUE(std::find(out.candidates.items.begin(), out.candidates.items.end(), "小") !=
                 out.candidates.items.end());
     EXPECT_TRUE(hasNoDuplicates(out.candidates.items));
@@ -1010,15 +1029,24 @@ MOKZ_TEST(Issue5SessionConsecutiveConsonantBackspaceAndIssue7SingleKanji) {
     }
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
     EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+    EXPECT_FALSE(out.candidates.items.empty());
+    EXPECT_EQ(out.candidates.items.back(), std::string(mokz::CandidateBuilder::kSingleKanjiTriggerLabel));
+    out = session.selectCandidate(static_cast<int>(out.candidates.items.size()) - 1);
+    EXPECT_TRUE(out.committedText.empty());
     EXPECT_TRUE(std::find(out.candidates.items.begin(), out.candidates.items.end(), "美") !=
                 out.candidates.items.end());
     EXPECT_TRUE(hasNoDuplicates(out.candidates.items));
     (void)session.reset();
 
-    // 単漢字変換: "あ" で "亜"・"阿" 等の単漢字候補が複数返ること
+    // 単漢字変換: "あ" の初期候補はコンパクトで末尾に「単漢字...」、展開後に "亜"・"阿" 等の単漢字が複数返ること
     EXPECT_TRUE(session.handleKeyEvent(asciiKey('a')).consumed);
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
     EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+    EXPECT_FALSE(out.candidates.items.empty());
+    EXPECT_EQ(out.candidates.items.back(), std::string(mokz::CandidateBuilder::kSingleKanjiTriggerLabel));
+    EXPECT_TRUE(out.candidates.items.size() < 10);
+    out = session.selectCandidate(static_cast<int>(out.candidates.items.size()) - 1);
+    EXPECT_TRUE(out.committedText.empty());
     EXPECT_TRUE(out.candidates.items.size() >= 20);
     EXPECT_TRUE(std::find(out.candidates.items.begin(), out.candidates.items.end(), "亜") !=
                 out.candidates.items.end());
@@ -1045,6 +1073,8 @@ MOKZ_TEST(WouldConsumeMatchesHandleKeyEventAndExternalWorkspace) {
         asciiKey('A', mokz::KeyMod_Shift),
         asciiKey('1'),
         asciiKey('9'),
+        asciiKey('1', mokz::KeyMod_Tab),
+        asciiKey('9', mokz::KeyMod_Tab),
         asciiKey('d', mokz::KeyMod_Ctrl),
         asciiKey('a', mokz::KeyMod_Ctrl),
         asciiKey('a', mokz::KeyMod_Alt),
@@ -1131,6 +1161,537 @@ MOKZ_TEST(WouldConsumeMatchesHandleKeyEventAndExternalWorkspace) {
     std::filesystem::remove_all(synthDir, ec);
 
     std::filesystem::remove_all(tmpDir, ec);
+}
+
+MOKZ_TEST(Issue8ShiftUppercasePreservesCompositionAndSwitchesToTempAscii) {
+    const auto synthDir = std::filesystem::temp_directory_path() / "mokz_test_issue8_temp_ascii";
+    std::error_code ec;
+    std::filesystem::remove_all(synthDir, ec);
+    EXPECT_TRUE(buildRichSyntheticModels(synthDir));
+
+    mokz::EngineRuntime rt;
+    EXPECT_TRUE(rt.init(synthDir, synthDir / "user"));
+    mokz::MokzSession session(rt);
+
+    auto typeStr = [&](std::string_view s) {
+        mokz::SessionOutput last;
+        for (char c : s) {
+            const uint8_t mods = (c >= 'A' && c <= 'Z') ? mokz::KeyMod_Shift : mokz::KeyMod_None;
+            last = session.handleKeyEvent(asciiKey(c, mods));
+        }
+        return last;
+    };
+
+    // 1. 入力開始時 (hasComposition == false) から Shift+A -> 未確定のまま一時英語入力へ移行、Enter 確定で自動復帰
+    {
+        session.reset();
+        auto out = session.handleKeyEvent(asciiKey('A', mokz::KeyMod_Shift));
+        EXPECT_TRUE(out.consumed);
+        EXPECT_TRUE(out.hasComposition);
+        EXPECT_TRUE(out.committedText.empty());
+        EXPECT_TRUE(out.tempAsciiMode);
+        EXPECT_EQ(joinPreedit(out), std::string("A"));
+
+        out = typeStr("pple");
+        EXPECT_TRUE(out.tempAsciiMode);
+        EXPECT_EQ(joinPreedit(out), std::string("Apple"));
+
+        out = session.handleKeyEvent(specialKey(mokz::KeyCode::Enter));
+        EXPECT_TRUE(out.consumed);
+        EXPECT_FALSE(out.hasComposition);
+        EXPECT_FALSE(out.tempAsciiMode);
+        EXPECT_EQ(out.committedText, std::string("Apple"));
+
+        // 確定後は自動で日本語入力へ戻っていること
+        out = session.handleKeyEvent(asciiKey('a'));
+        EXPECT_FALSE(out.tempAsciiMode);
+        EXPECT_EQ(joinPreedit(out), std::string("あ"));
+    }
+
+    // 2. INPUTTING 中 (未確定かなあり) に Shift+A -> 前のかなを確定せず保持したまま一時英語入力へ移行
+    {
+        session.reset();
+        (void)typeStr("kyouha");
+        auto out = session.handleKeyEvent(asciiKey('G', mokz::KeyMod_Shift));
+        EXPECT_TRUE(out.consumed);
+        EXPECT_TRUE(out.hasComposition);
+        EXPECT_TRUE(out.committedText.empty());
+        EXPECT_TRUE(out.tempAsciiMode);
+        EXPECT_EQ(joinPreedit(out), std::string("きょうはG"));
+
+        out = typeStr("itHub");
+        EXPECT_TRUE(out.tempAsciiMode);
+        EXPECT_EQ(joinPreedit(out), std::string("きょうはGitHub"));
+
+        out = session.handleKeyEvent(specialKey(mokz::KeyCode::Enter));
+        EXPECT_EQ(out.committedText, std::string("きょうはGitHub"));
+        EXPECT_FALSE(out.tempAsciiMode);
+    }
+
+    // 3. CONVERT_STAGE2 中 (連文節変換中) に Shift+A -> 変換中の文を誤確定せず未確定保持＋一時英語入力へ移行
+    {
+        session.reset();
+        (void)typeStr("kyouhaiitenkidesu");
+        auto conv = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
+        EXPECT_EQ(conv.mode, mokz::ImeMode::CONVERT_STAGE2);
+        const std::string beforeText = joinPreedit(conv);
+        EXPECT_FALSE(beforeText.empty());
+
+        auto out = session.handleKeyEvent(asciiKey('W', mokz::KeyMod_Shift));
+        EXPECT_TRUE(out.consumed);
+        EXPECT_TRUE(out.hasComposition);
+        EXPECT_TRUE(out.committedText.empty()); // 誤確定されないこと
+        EXPECT_TRUE(out.tempAsciiMode);
+        EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
+        EXPECT_EQ(joinPreedit(out), beforeText + "W");
+
+        out = typeStr("indows");
+        EXPECT_TRUE(out.tempAsciiMode);
+        EXPECT_EQ(joinPreedit(out), beforeText + "Windows");
+
+        out = session.handleKeyEvent(specialKey(mokz::KeyCode::Enter));
+        EXPECT_EQ(out.committedText, beforeText + "Windows");
+        EXPECT_FALSE(out.tempAsciiMode);
+    }
+
+    std::filesystem::remove_all(synthDir, ec);
+}
+
+MOKZ_TEST(Issue14BareDigitInputsNumberAndTabDigitSelectsCandidate) {
+    const auto synthDir = std::filesystem::temp_directory_path() / "mokz_test_issue14_tab_digit";
+    std::error_code ec;
+    std::filesystem::remove_all(synthDir, ec);
+    EXPECT_TRUE(buildRichSyntheticModels(synthDir));
+
+    mokz::EngineRuntime rt;
+    EXPECT_TRUE(rt.init(synthDir, synthDir / "user"));
+    rt.history().recordCommit("にほんご", "日本語");
+    rt.history().recordCommit("にほんご", "ニホンゴ");
+    mokz::MokzSession session(rt);
+
+    auto typeStr = [&](std::string_view s) {
+        mokz::SessionOutput last;
+        for (char c : s) {
+            last = session.handleKeyEvent(asciiKey(c));
+        }
+        return last;
+    };
+
+    // 1. INPUTTING（予測候補表示中）で単体数字 '1' を押しても候補選択にならず数字 '1' が入力されること
+    {
+        session.reset();
+        auto out = typeStr("nihongo");
+        EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
+        EXPECT_TRUE(out.candidates.visible);
+        EXPECT_TRUE(out.candidates.items.size() >= 2);
+
+        out = session.handleKeyEvent(asciiKey('1'));
+        EXPECT_TRUE(out.consumed);
+        EXPECT_TRUE(out.committedText.empty());
+        EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
+        EXPECT_EQ(joinPreedit(out), std::string("にほんご1"));
+    }
+
+    // 2. INPUTTING（予測候補表示中）で Tab+2 同時押し -> 候補2番目を選択確定すること
+    {
+        session.reset();
+        auto out = typeStr("nihongo");
+        EXPECT_TRUE(out.candidates.visible);
+        EXPECT_TRUE(out.candidates.items.size() >= 2);
+        const std::string expectedCand2 = out.candidates.items[1];
+
+        out = session.handleKeyEvent(asciiKey('2', mokz::KeyMod_Tab));
+        EXPECT_TRUE(out.consumed);
+        EXPECT_FALSE(out.hasComposition);
+        EXPECT_EQ(out.committedText, expectedCand2);
+    }
+
+    // 3. CONVERT_STAGE1 で単体数字 '2' は候補選択せず、現在選択中候補を確定＋新規 '2' を入力すること
+    {
+        session.reset();
+        (void)typeStr("nihongo");
+        auto st1 = session.handleKeyEvent(specialKey(mokz::KeyCode::Tab));
+        EXPECT_EQ(st1.mode, mokz::ImeMode::CONVERT_STAGE1);
+        const std::string firstCand = st1.candidates.items[0];
+
+        auto out = session.handleKeyEvent(asciiKey('2'));
+        EXPECT_TRUE(out.consumed);
+        EXPECT_EQ(out.committedText, firstCand);
+        EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
+        EXPECT_EQ(joinPreedit(out), std::string("2"));
+    }
+
+    // 4. CONVERT_STAGE1 で Tab+2 は 2番目の候補を直接確定し、範囲外 Tab+9 は数字を漏らさず消費のみ
+    {
+        session.reset();
+        (void)typeStr("nihongo");
+        auto st1 = session.handleKeyEvent(specialKey(mokz::KeyCode::Tab));
+        EXPECT_EQ(st1.mode, mokz::ImeMode::CONVERT_STAGE1);
+        const std::string cand2 = st1.candidates.items[1];
+
+        if (st1.candidates.items.size() < 9) {
+            auto noop = session.handleKeyEvent(asciiKey('9', mokz::KeyMod_Tab));
+            EXPECT_TRUE(noop.consumed);
+            EXPECT_TRUE(noop.committedText.empty());
+            EXPECT_EQ(noop.mode, mokz::ImeMode::CONVERT_STAGE1);
+        }
+
+        auto out = session.handleKeyEvent(asciiKey('2', mokz::KeyMod_Tab));
+        EXPECT_TRUE(out.consumed);
+        EXPECT_FALSE(out.hasComposition);
+        EXPECT_EQ(out.committedText, cand2);
+    }
+
+    // 5. CONVERT_STAGE2 で単体数字 '1' は候補選択せず、現在の変換文字列を確定して '1' を入力開始すること
+    {
+        session.reset();
+        (void)typeStr("kyouha");
+        auto conv = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
+        EXPECT_EQ(conv.mode, mokz::ImeMode::CONVERT_STAGE2);
+        EXPECT_TRUE(conv.candidates.visible);
+        const std::string convText = joinPreedit(conv);
+
+        auto out = session.handleKeyEvent(asciiKey('1'));
+        EXPECT_TRUE(out.consumed);
+        EXPECT_EQ(out.committedText, convText);
+        EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
+        EXPECT_EQ(joinPreedit(out), std::string("1"));
+    }
+
+    // 6. CONVERT_STAGE2 で Tab+2 同時押し -> 2番目候補を選択確定すること
+    {
+        session.reset();
+        (void)typeStr("kyouha");
+        auto conv = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
+        EXPECT_EQ(conv.mode, mokz::ImeMode::CONVERT_STAGE2);
+        EXPECT_TRUE(conv.candidates.items.size() >= 2);
+        const std::string cand2 = conv.candidates.items[1];
+
+        auto out = session.handleKeyEvent(asciiKey('2', mokz::KeyMod_Tab));
+        EXPECT_TRUE(out.consumed);
+        EXPECT_FALSE(out.hasComposition);
+        EXPECT_EQ(out.committedText, cand2);
+    }
+
+    std::filesystem::remove_all(synthDir, ec);
+}
+
+MOKZ_TEST(Issue15SingleKanjiSlotSeparatedAndExpandedOnSelection) {
+    const auto synthDir = std::filesystem::temp_directory_path() / "mokz_test_issue15_single_kanji";
+    std::error_code ec;
+    std::filesystem::remove_all(synthDir, ec);
+    EXPECT_TRUE(buildRichSyntheticModels(synthDir));
+
+    mokz::EngineRuntime rt;
+    EXPECT_TRUE(rt.init(synthDir, synthDir / "user"));
+    mokz::MokzSession session(rt);
+
+    // 1. "あ" 変換: 通常候補末尾に「単漢字...」が入り、そこへカーソル移動してもプリエディットに「単漢字...」が入らないこと
+    EXPECT_TRUE(session.handleKeyEvent(asciiKey('a')).consumed);
+    auto out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
+    EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+    EXPECT_FALSE(out.candidates.items.empty());
+    EXPECT_EQ(out.candidates.items.back(), std::string(mokz::CandidateBuilder::kSingleKanjiTriggerLabel));
+    const int triggerIdx = static_cast<int>(out.candidates.items.size()) - 1;
+
+    // Space で末尾の「単漢字...」枠まで移動
+    for (int i = 0; i < triggerIdx; ++i) {
+        out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
+    }
+    EXPECT_EQ(out.candidates.selectedIndex, triggerIdx);
+    EXPECT_TRUE(joinPreedit(out) != std::string(mokz::CandidateBuilder::kSingleKanjiTriggerLabel));
+
+    // Enter で「単漢字...」枠を決定 -> 確定せず単漢字一覧へ展開されること
+    out = session.handleKeyEvent(specialKey(mokz::KeyCode::Enter));
+    EXPECT_TRUE(out.consumed);
+    EXPECT_TRUE(out.committedText.empty());
+    EXPECT_TRUE(out.hasComposition);
+    EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+    EXPECT_EQ(out.candidates.selectedIndex, 0);
+    EXPECT_TRUE(out.candidates.items.size() >= 20);
+    EXPECT_TRUE(std::find(out.candidates.items.begin(), out.candidates.items.end(), "亜") !=
+                out.candidates.items.end());
+    EXPECT_TRUE(std::find(out.candidates.items.begin(), out.candidates.items.end(),
+                          mokz::CandidateBuilder::kSingleKanjiTriggerLabel) ==
+                out.candidates.items.end());
+
+    // Escape で単漢字展開から通常候補リストへ戻れること
+    out = session.handleKeyEvent(specialKey(mokz::KeyCode::Escape));
+    EXPECT_TRUE(out.consumed);
+    EXPECT_TRUE(out.hasComposition);
+    EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+    EXPECT_EQ(out.candidates.items.back(), std::string(mokz::CandidateBuilder::kSingleKanjiTriggerLabel));
+
+    // Tab+番号で「単漢字...」枠を選んでも単漢字展開が発動すること
+    if (triggerIdx < 9) {
+        const char digit = static_cast<char>('1' + triggerIdx);
+        out = session.handleKeyEvent(asciiKey(digit, mokz::KeyMod_Tab));
+        EXPECT_TRUE(out.consumed);
+        EXPECT_TRUE(out.committedText.empty());
+        EXPECT_TRUE(out.candidates.items.size() >= 20);
+
+        // 展開された単漢字一覧から Tab+1 で単漢字を確定できること
+        const std::string firstSingleKanji = out.candidates.items[0];
+        out = session.handleKeyEvent(asciiKey('1', mokz::KeyMod_Tab));
+        EXPECT_TRUE(out.consumed);
+        EXPECT_FALSE(out.hasComposition);
+        EXPECT_EQ(out.committedText, firstSingleKanji);
+    }
+
+    std::filesystem::remove_all(synthDir, ec);
+}
+
+MOKZ_TEST(Issue15GridLeftRightColumnNavigationMatchesLayout) {
+    const auto synthDir = std::filesystem::temp_directory_path() / "mokz_test_issue15_grid_lr";
+    std::error_code ec;
+    std::filesystem::remove_all(synthDir, ec);
+    EXPECT_TRUE(buildRichSyntheticModels(synthDir));
+
+    mokz::EngineRuntime rt;
+    EXPECT_TRUE(rt.init(synthDir, synthDir / "user"));
+    mokz::MokzSession session(rt);
+
+    auto expectedGridExpanded = [](const mokz::SessionOutput& out) {
+        const int n = static_cast<int>(out.candidates.items.size());
+        if (!out.candidates.visible || n <= mokz::MokzSession::CANDIDATE_PAGE_SIZE) {
+            return false;
+        }
+        return out.singleKanjiExpanded ||
+               (out.candidates.selectedIndex >= mokz::MokzSession::CANDIDATE_PAGE_SIZE);
+    };
+
+    // 1. 「単漢字...」展開中: selectedIndex == 0 から即座にグリッド列移動が有効、
+    //    Right (+9) / Left (-9) および先頭・末尾クランプが動作すること
+    {
+        session.reset();
+        EXPECT_TRUE(session.handleKeyEvent(asciiKey('a')).consumed);
+        auto out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
+        EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+        EXPECT_FALSE(out.singleKanjiExpanded);
+        EXPECT_EQ(session.isGridColumnNavigationActive(), expectedGridExpanded(out));
+
+        // 末尾の「単漢字...」を展開
+        const int triggerIdx = static_cast<int>(out.candidates.items.size()) - 1;
+        out = session.selectCandidate(triggerIdx);
+        EXPECT_TRUE(out.singleKanjiExpanded);
+        EXPECT_EQ(out.candidates.selectedIndex, 0);
+        const int total = static_cast<int>(out.candidates.items.size());
+        EXPECT_TRUE(total >= 20);
+        EXPECT_TRUE(session.isGridColumnNavigationActive());
+        EXPECT_EQ(session.isGridColumnNavigationActive(), expectedGridExpanded(out));
+
+        // Right: 0 -> 9 -> 18
+        out = session.handleKeyEvent(specialKey(mokz::KeyCode::Right));
+        EXPECT_TRUE(out.consumed);
+        EXPECT_TRUE(out.singleKanjiExpanded);
+        EXPECT_EQ(out.candidates.selectedIndex, 9);
+        EXPECT_EQ(joinPreedit(out), out.candidates.items[9]);
+
+        out = session.handleKeyEvent(specialKey(mokz::KeyCode::Right));
+        EXPECT_EQ(out.candidates.selectedIndex, 18);
+        EXPECT_EQ(joinPreedit(out), out.candidates.items[18]);
+
+        // 末尾を超えるまで Right を繰り返すと最終候補 (total - 1) へクランプされること
+        for (int i = 0; i < 20; ++i) {
+            out = session.handleKeyEvent(specialKey(mokz::KeyCode::Right));
+        }
+        EXPECT_EQ(out.candidates.selectedIndex, total - 1);
+        EXPECT_EQ(joinPreedit(out), out.candidates.items[static_cast<size_t>(total - 1)]);
+
+        // Left: -9 ずつ戻り、0 未満は先頭 0 へクランプされること
+        const int expectedPrev = std::max(0, (total - 1) - 9);
+        out = session.handleKeyEvent(specialKey(mokz::KeyCode::Left));
+        EXPECT_EQ(out.candidates.selectedIndex, expectedPrev);
+
+        for (int i = 0; i < 20; ++i) {
+            out = session.handleKeyEvent(specialKey(mokz::KeyCode::Left));
+        }
+        EXPECT_EQ(out.candidates.selectedIndex, 0);
+        EXPECT_TRUE(out.singleKanjiExpanded);
+        EXPECT_TRUE(session.isGridColumnNavigationActive());
+    }
+
+    // 2. 通常変換 (CONVERT_STAGE2, >9件の "こう"): 1列目 (0..8) では false、
+    //    2列目以降 (selectedIndex >= 9) では true となり Right(+9)/Left(-9) で列移動すること
+    {
+        session.reset();
+        for (char c : std::string("kou")) {
+            EXPECT_TRUE(session.handleKeyEvent(asciiKey(c)).consumed);
+        }
+        auto out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
+        EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+        const int total = static_cast<int>(out.candidates.items.size());
+        EXPECT_TRUE(total >= 20);
+        EXPECT_FALSE(session.isGridColumnNavigationActive());
+        EXPECT_EQ(session.isGridColumnNavigationActive(), expectedGridExpanded(out));
+
+        // PageDown で 2列目先頭 (index 9) へ進むとグリッド展開状態になる
+        out = session.handleKeyEvent(specialKey(mokz::KeyCode::PageDown));
+        EXPECT_EQ(out.candidates.selectedIndex, 9);
+        EXPECT_TRUE(session.isGridColumnNavigationActive());
+        EXPECT_EQ(session.isGridColumnNavigationActive(), expectedGridExpanded(out));
+
+        // Down で index 10 (col 1, row 1) -> Right で index 19 (col 2, row 1)
+        out = session.handleKeyEvent(specialKey(mokz::KeyCode::Down));
+        EXPECT_EQ(out.candidates.selectedIndex, 10);
+        out = session.handleKeyEvent(specialKey(mokz::KeyCode::Right));
+        EXPECT_EQ(out.candidates.selectedIndex, 19);
+        EXPECT_EQ(session.isGridColumnNavigationActive(), expectedGridExpanded(out));
+
+        // Left で index 10 -> もう一回 Left で index 1 (1列目へ戻ると expanded == false に一致)
+        out = session.handleKeyEvent(specialKey(mokz::KeyCode::Left));
+        EXPECT_EQ(out.candidates.selectedIndex, 10);
+        out = session.handleKeyEvent(specialKey(mokz::KeyCode::Left));
+        EXPECT_EQ(out.candidates.selectedIndex, 1);
+        EXPECT_FALSE(session.isGridColumnNavigationActive());
+        EXPECT_EQ(session.isGridColumnNavigationActive(), expectedGridExpanded(out));
+    }
+
+    // 3. 予測選択 (CONVERT_STAGE1, >9件の 'k'): 2列目以降では Left/Right が列移動（確定せず）、
+    //    wouldConsume も一致すること
+    {
+        session.reset();
+        auto out = session.handleKeyEvent(asciiKey('k'));
+        EXPECT_TRUE(out.candidates.items.size() >= 40);
+
+        out = session.handleKeyEvent(specialKey(mokz::KeyCode::PageDown));
+        EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE1);
+        EXPECT_EQ(out.candidates.selectedIndex, 9);
+        EXPECT_TRUE(session.isGridColumnNavigationActive());
+        EXPECT_TRUE(session.wouldConsume(specialKey(mokz::KeyCode::Right)));
+        EXPECT_TRUE(session.wouldConsume(specialKey(mokz::KeyCode::Left)));
+
+        // Right で 9 -> 18（確定されない）
+        out = session.handleKeyEvent(specialKey(mokz::KeyCode::Right));
+        EXPECT_TRUE(out.consumed);
+        EXPECT_TRUE(out.committedText.empty());
+        EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE1);
+        EXPECT_EQ(out.candidates.selectedIndex, 18);
+
+        // Left で 18 -> 9 -> 0
+        out = session.handleKeyEvent(specialKey(mokz::KeyCode::Left));
+        EXPECT_EQ(out.candidates.selectedIndex, 9);
+        out = session.handleKeyEvent(specialKey(mokz::KeyCode::Left));
+        EXPECT_EQ(out.candidates.selectedIndex, 0);
+        EXPECT_FALSE(session.isGridColumnNavigationActive());
+        EXPECT_FALSE(session.wouldConsume(specialKey(mokz::KeyCode::Left)));
+        EXPECT_TRUE(session.wouldConsume(specialKey(mokz::KeyCode::Right)));
+    }
+
+    std::filesystem::remove_all(synthDir, ec);
+}
+
+MOKZ_TEST(Issue9ShiftUppercaseAutoEnglishJapaneseBoundary) {
+    // 1. EnglishJapaneseSplitter ルールベース単体テスト
+    {
+        mokz::EnglishJapaneseSplitter::SplitResult res;
+
+        // 明示変換モード (liveTypingMode = false)
+        EXPECT_TRUE(mokz::EnglishJapaneseSplitter::splitMixedTokenRuleOnly("GitHubwotsukau", res, false));
+        EXPECT_EQ(res.englishPart, std::string("GitHub"));
+        EXPECT_EQ(res.kanaPart, std::string("をつかう"));
+
+        EXPECT_TRUE(mokz::EnglishJapaneseSplitter::splitMixedTokenRuleOnly("Windowsnosettei", res, false));
+        EXPECT_EQ(res.englishPart, std::string("Windows"));
+        EXPECT_EQ(res.kanaPart, std::string("のせってい"));
+
+        EXPECT_TRUE(mokz::EnglishJapaneseSplitter::splitMixedTokenRuleOnly("Applenitsuite", res, false));
+        EXPECT_EQ(res.englishPart, std::string("Apple"));
+        EXPECT_EQ(res.kanaPart, std::string("について"));
+
+        EXPECT_TRUE(mokz::EnglishJapaneseSplitter::splitMixedTokenRuleOnly("Windows11nosettei", res, false));
+        EXPECT_EQ(res.englishPart, std::string("Windows11"));
+        EXPECT_EQ(res.kanaPart, std::string("のせってい"));
+
+        EXPECT_TRUE(mokz::EnglishJapaneseSplitter::splitMixedTokenRuleOnly("GitHubdesu", res, false));
+        EXPECT_EQ(res.englishPart, std::string("GitHub"));
+        EXPECT_EQ(res.kanaPart, std::string("です"));
+
+        // ライブ入力モード (liveTypingMode = true): 誤爆しないこと
+        EXPECT_TRUE(mokz::EnglishJapaneseSplitter::splitMixedTokenRuleOnly("GitHubwo", res, true));
+        EXPECT_EQ(res.englishPart, std::string("GitHub"));
+        EXPECT_EQ(res.kanaPart, std::string("を"));
+
+        EXPECT_TRUE(mokz::EnglishJapaneseSplitter::splitMixedTokenRuleOnly("GitHubdesu", res, true));
+        EXPECT_EQ(res.englishPart, std::string("GitHub"));
+        EXPECT_EQ(res.kanaPart, std::string("です"));
+
+        // 純粋な英単語は絶対に分割されないこと
+        const std::vector<std::string> pureEnglish = {
+            "GitHub", "Apple", "Windows", "Chrome", "Google", "Code", "Mode",
+            "Create", "Update", "Delete", "Message", "Firefox", "Python", "Ubuntu"
+        };
+        for (const auto& w : pureEnglish) {
+            EXPECT_FALSE(mokz::EnglishJapaneseSplitter::splitMixedTokenRuleOnly(w, res, false));
+            EXPECT_FALSE(mokz::EnglishJapaneseSplitter::splitMixedTokenRuleOnly(w, res, true));
+        }
+    }
+
+    // 2. MokzSession ライブ入力＋Viterbi 変換統合テスト
+    const auto synthDir = std::filesystem::temp_directory_path() / "mokz_test_issue9_en_jp";
+    std::error_code ec;
+    std::filesystem::remove_all(synthDir, ec);
+    EXPECT_TRUE(buildRichSyntheticModels(synthDir));
+
+    mokz::EngineRuntime rt;
+    EXPECT_TRUE(rt.init(synthDir, synthDir / "user"));
+    mokz::MokzSession session(rt);
+
+    auto typeStr = [&](std::string_view s) {
+        mokz::SessionOutput last;
+        for (char c : s) {
+            const uint8_t mods = (c >= 'A' && c <= 'Z') ? mokz::KeyMod_Shift : mokz::KeyMod_None;
+            last = session.handleKeyEvent(asciiKey(c, mods));
+        }
+        return last;
+    };
+
+    // (a) Shift+G i t Shift+H u b w o -> "を" 完成時点で自動的に tempAsciiMode を抜けて "GitHubを" へ切替
+    {
+        session.reset();
+        auto out = typeStr("GitHub");
+        EXPECT_TRUE(out.tempAsciiMode);
+        EXPECT_EQ(joinPreedit(out), std::string("GitHub"));
+
+        out = typeStr("wo");
+        EXPECT_FALSE(out.tempAsciiMode);
+        EXPECT_EQ(joinPreedit(out), std::string("GitHubを"));
+
+        // 後続の日本語ローマ字入力は通常の日本語入力として継続する
+        out = typeStr("kyou");
+        EXPECT_FALSE(out.tempAsciiMode);
+        EXPECT_EQ(joinPreedit(out), std::string("GitHubをきょう"));
+
+        // Space で変換すると "GitHub" は英語のまま保持され、日本語部分のみ変換される
+        out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
+        EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+        EXPECT_TRUE(joinPreedit(out).starts_with("GitHub"));
+    }
+
+    // (b) Shift+W i n d o w s n o k y o u -> "のき" 辺りで自動切替され "Windowsのきょう" になる
+    {
+        session.reset();
+        auto out = typeStr("Windows");
+        EXPECT_TRUE(out.tempAsciiMode);
+        EXPECT_EQ(joinPreedit(out), std::string("Windows"));
+
+        out = typeStr("nokyou");
+        EXPECT_FALSE(out.tempAsciiMode);
+        EXPECT_EQ(joinPreedit(out), std::string("Windowsのきょう"));
+    }
+
+    // (c) ViterbiEngine::convertToSegments 直接呼出でも未分割の混在トークンを日英分離して変換する
+    {
+        mokz::EngineWorkspace ws;
+        auto segs = mokz::ViterbiEngine::convertToSegments(rt, ws, "GitHubwotsukau");
+        EXPECT_TRUE(segs.size() >= 2);
+        EXPECT_EQ(segs[0].word, std::string("GitHub"));
+        EXPECT_EQ(segs[0].startChar, 0);
+        EXPECT_EQ(segs[0].endChar, 6);
+        EXPECT_EQ(segs[1].startChar, 6);
+    }
+
+    std::filesystem::remove_all(synthDir, ec);
 }
 
 MOKZ_TEST_MAIN()

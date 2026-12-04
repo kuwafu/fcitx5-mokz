@@ -151,6 +151,11 @@ MOKZ_TEST(AllMessageTypesRoundTripAndWireSizes) {
     KeyEventRequest specialReq{0x1122334455667788ull, KeyEvent{KeyCode::Right, kModShift, 0}};
     assertRoundTrip(MsgType::KeyEvent, kFlagNone, 6, specialReq, 12);
 
+    // Issue #14: Tab+数字 同時押し修飾フラグ kModTab ラウンドトリップ
+    KeyEventRequest tabDigitReq{0x1122334455667788ull, KeyEvent{KeyCode::PrintableAscii, kModTab, '3'}};
+    assertRoundTrip(MsgType::TestKeyEvent, kFlagNone, 61, tabDigitReq, 12);
+    assertRoundTrip(MsgType::KeyEvent, kFlagNone, 62, tabDigitReq, 12);
+
     // SELECT_CANDIDATE (8 + 4 = 12 bytes)
     assertRoundTrip(MsgType::SelectCandidate, kFlagNone, 7, SelectCandidateRequest{42, 3}, 12);
 

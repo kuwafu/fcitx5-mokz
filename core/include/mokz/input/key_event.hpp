@@ -30,7 +30,8 @@ enum KeyModifier : uint8_t {
     KeyMod_None  = 0,
     KeyMod_Shift = 1 << 0,
     KeyMod_Ctrl  = 1 << 1,
-    KeyMod_Alt   = 1 << 2
+    KeyMod_Alt   = 1 << 2,
+    KeyMod_Tab   = 1 << 3 // Tab キー押下中の同時押し（Issue #14: Tab+1..9 候補番号選択用）
 };
 
 enum class FnKey : uint8_t {
@@ -50,6 +51,7 @@ struct KeyEvent {
     constexpr bool hasShift() const noexcept { return (modifiers & KeyMod_Shift) != 0; }
     constexpr bool hasCtrl()  const noexcept { return (modifiers & KeyMod_Ctrl)  != 0; }
     constexpr bool hasAlt()   const noexcept { return (modifiers & KeyMod_Alt)   != 0; }
+    constexpr bool hasTab()   const noexcept { return (modifiers & KeyMod_Tab)   != 0; }
 
     constexpr FnKey toFnKey() const noexcept {
         switch (code) {

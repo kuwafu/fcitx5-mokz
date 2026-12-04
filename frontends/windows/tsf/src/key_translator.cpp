@@ -149,16 +149,35 @@ bool translateRawKeyToIpc(const LocalMirrorState& mirror,
     // テンキー 0..9 は変換中の候補選択・数値入力にも利用可能にする
     if (raw.vk >= kVkNumpad0 && raw.vk <= kVkNumpad9) {
         const auto digit = static_cast<std::uint8_t>('0' + (raw.vk - kVkNumpad0));
+        // Issue #14: Tab 物理押下中かつ Shift なしの 1..9 のみ kModTab を付与する
+        if (raw.tabDown && !raw.shiftDown && digit >= '1' && digit <= '9') {
+            mods |= ipc::kModTab;
+        }
         outKey = ipc::KeyEvent{ipc::KeyCode::PrintableAscii, mods, digit};
+        return true;
+    }
+
+    // Issue #8: Shift + 英字キー (A..Z) で ToUnicodeEx が 0 になった場合でも大文字として確実に伝達する
+    if (raw.shiftDown && raw.vk >= 'A' && raw.vk <= 'Z' && raw.unicodeChar == 0u) {
+        outKey = ipc::KeyEvent{
+            ipc::KeyCode::PrintableAscii,
+            mods,
+            static_cast<std::uint8_t>(raw.vk),
+        };
         return true;
     }
 
     // 印字可能 ASCII (0x21..0x7E; 0x20 は kVkSpace で処理済み)
     if (raw.unicodeChar >= 0x21u && raw.unicodeChar <= 0x7Eu) {
+        std::uint8_t ch = static_cast<std::uint8_t>(raw.unicodeChar);
+        // Issue #14: Tab 物理押下中かつ Shift なしの '1'..'9' のみ kModTab を付与する
+        if (raw.tabDown && !raw.shiftDown && ch >= '1' && ch <= '9') {
+            mods |= ipc::kModTab;
+        }
         outKey = ipc::KeyEvent{
             ipc::KeyCode::PrintableAscii,
             mods,
-            static_cast<std::uint8_t>(raw.unicodeChar),
+            ch,
         };
         return true;
     }

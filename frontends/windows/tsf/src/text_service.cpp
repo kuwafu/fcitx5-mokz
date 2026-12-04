@@ -683,6 +683,16 @@ void CTextService::syncStateFromCompartments(bool allowCommit) noexcept {
     }
 }
 
+bool CTextService::isContextHardDisabled(ITfContext* pic) const noexcept {
+    if (pic == nullptr) return false;
+    ComPtr<ITfCompartmentMgr> compMgr;
+    if (FAILED(pic->QueryInterface(IID_ITfCompartmentMgr, compMgr.putVoid())) || !compMgr) {
+        return false;
+    }
+    LONG val = 0;
+    return getCompartmentDword(compMgr.get(), GUID_COMPARTMENT_KEYBOARD_DISABLED, val) && val != 0;
+}
+
 bool CTextService::isContextKeyboardDisabled(ITfContext* pic) const noexcept {
     if (pic == nullptr) return true;
     ComPtr<ITfCompartmentMgr> compMgr;
@@ -890,10 +900,12 @@ RawKeyInput CTextService::buildRawKeyInput(WPARAM wParam, LPARAM lParam) const n
 
     BYTE keyState[256] = {};
     if (::GetKeyboardState(keyState)) {
-        raw.shiftDown = (keyState[VK_SHIFT] & 0x80) != 0;
+        raw.shiftDown = ((keyState[VK_SHIFT] & 0x80) != 0) || ((::GetKeyState(VK_SHIFT) & 0x8000) != 0);
         raw.ctrlDown  = (keyState[VK_CONTROL] & 0x80) != 0;
         raw.altDown   = (keyState[VK_MENU] & 0x80) != 0;
         raw.winDown   = ((keyState[VK_LWIN] | keyState[VK_RWIN]) & 0x80) != 0;
+        // Issue #14: Tab 物理押下中か（遅延・保留せず同時押し数字キー判定のみに使用）
+        raw.tabDown   = ((::GetKeyState(VK_TAB) & 0x8000) != 0) || ((keyState[VK_TAB] & 0x80) != 0);
 
         // ToUnicodeEx のフラグ 0x04 (Win10 1607+): キーボード内部状態（デッドキー等）を書き換えない
         const UINT scanCode = static_cast<UINT>((lParam >> 16) & 0xFFu);
@@ -909,6 +921,15 @@ RawKeyInput CTextService::buildRawKeyInput(WPARAM wParam, LPARAM lParam) const n
         } else if (rc <= 0 && !raw.shiftDown && !raw.ctrlDown && !raw.altDown && !raw.winDown &&
                    raw.vk >= '0' && raw.vk <= '9') {
             raw.unicodeChar = static_cast<std::uint32_t>(raw.vk);
+        }
+
+        // Issue #8: GetKeyState(VK_SHIFT) < 0 かつ英字キーの場合、keyState が古い環境でも確実に大文字を伝達
+        if (raw.shiftDown && !raw.ctrlDown && !raw.altDown && !raw.winDown &&
+            raw.vk >= 'A' && raw.vk <= 'Z') {
+            const bool capsOn = (keyState[VK_CAPITAL] & 0x01) != 0;
+            if (!capsOn) {
+                raw.unicodeChar = static_cast<std::uint32_t>(raw.vk);
+            }
         }
     }
     return raw;
@@ -1045,7 +1066,14 @@ STDMETHODIMP CTextService::OnTestKeyDown(ITfContext* pic, WPARAM wParam, LPARAM 
     *pfEaten = FALSE;
 
     try {
-        if (!active_ || pic == nullptr || isContextKeyboardDisabled(pic)) {
+        if (!active_ || pic == nullptr) {
+            return S_OK;
+        }
+        if (isContextKeyboardDisabled(pic)) {
+            // Issue #13: GUID_COMPARTMENT_EMPTYCONTEXT が立っていても「半角/全角」トグル自体は通す
+            if (!isContextHardDisabled(pic) && isImeToggleKey(buildRawKeyInput(wParam, lParam))) {
+                *pfEaten = TRUE;
+            }
             return S_OK;
         }
 
@@ -1107,7 +1135,15 @@ STDMETHODIMP CTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
     *pfEaten = FALSE;
 
     try {
-        if (!active_ || pic == nullptr || isContextKeyboardDisabled(pic)) {
+        if (!active_ || pic == nullptr) {
+            return S_OK;
+        }
+        if (isContextKeyboardDisabled(pic)) {
+            // Issue #13: OnTestKeyDown と厳密一致させ、EMPTYCONTEXT でも「半角/全角」トグルを通す
+            if (!isContextHardDisabled(pic) && isImeToggleKey(buildRawKeyInput(wParam, lParam))) {
+                toggleImeOpenClose(pic);
+                *pfEaten = TRUE;
+            }
             return S_OK;
         }
 
@@ -1163,7 +1199,7 @@ STDMETHODIMP CTextService::OnTestKeyUp(ITfContext* pic, WPARAM wParam, LPARAM lP
     if (pfEaten == nullptr) return E_INVALIDARG;
     *pfEaten = FALSE;
     try {
-        if (!active_ || pic == nullptr || isContextKeyboardDisabled(pic)) {
+        if (!active_ || pic == nullptr || isContextHardDisabled(pic)) {
             return S_OK;
         }
         const std::uint16_t vk = resolveVirtualKeyFromLParam(wParam, lParam, ::GetKeyboardLayout(0));
@@ -1180,7 +1216,7 @@ STDMETHODIMP CTextService::OnKeyUp(ITfContext* pic, WPARAM wParam, LPARAM lParam
     if (pfEaten == nullptr) return E_INVALIDARG;
     *pfEaten = FALSE;
     try {
-        if (!active_ || pic == nullptr || isContextKeyboardDisabled(pic)) {
+        if (!active_ || pic == nullptr || isContextHardDisabled(pic)) {
             return S_OK;
         }
         const std::uint16_t vk = resolveVirtualKeyFromLParam(wParam, lParam, ::GetKeyboardLayout(0));
@@ -1214,7 +1250,8 @@ STDMETHODIMP CTextService::OnPreservedKey(ITfContext* pic, REFGUID rguid, BOOL* 
         }
 
         if (pic != nullptr) {
-            if (isContextKeyboardDisabled(pic)) {
+            // Issue #13: GUID_COMPARTMENT_EMPTYCONTEXT のみでは「半角/全角」トグルを遮断しない
+            if (isContextHardDisabled(pic)) {
                 return S_OK;
             }
             focusedContext_ = ComPtr<ITfContext>(pic, true);
@@ -1504,12 +1541,12 @@ HRESULT CTextService::applySnapshotInEditSession(ITfContext* pic,
     if (snap.candidates.visible && !snap.candidates.items.empty()) {
         RECT targetRect{};
         if (queryTargetScreenRect(pic, ec, candidateAnchorRange.get(), targetRect)) {
-            candidateWindow_.show(snap.candidates, targetRect, nullptr);
+            candidateWindow_.show(snap.candidates, targetRect, nullptr, mirror_.singleKanjiExpanded);
         } else {
             POINT pt{};
             ::GetCursorPos(&pt);
             targetRect = RECT{pt.x, pt.y, pt.x + 1, pt.y + 20};
-            candidateWindow_.show(snap.candidates, targetRect, nullptr);
+            candidateWindow_.show(snap.candidates, targetRect, nullptr, mirror_.singleKanjiExpanded);
         }
     } else {
         candidateWindow_.hide();

@@ -49,12 +49,17 @@ public:
     int charPos() const noexcept { return charPos_; }
     int activeSegmentIndex() const noexcept { return focusedSegmentIndex_; }
     bool tempAsciiMode() const noexcept { return tempAsciiMode_; }
+    bool singleKanjiExpanded() const noexcept { return singleKanjiExpanded_; }
+    bool isGridColumnNavigationActive() const noexcept;
     SessionOutput snapshot(bool consumed = false, std::string committedText = {}) const;
 
 private:
     std::string makeDisplayedTextForCommit() const;
     std::string makeInputtingDisplayText() const;
     bool isCurrentSelectionWhole() const noexcept;
+    bool isSingleKanjiTriggerIndex(int idx) const noexcept;
+    bool expandSingleKanjiCandidates();
+    bool tryAutoSplitTempAsciiToJapanese();
     std::vector<ViterbiSegment> segmentCurrentPreedit();
     void flushPendingAtCursor();
     void insertConfirmedAtCursor(std::string_view s);
@@ -80,12 +85,14 @@ private:
     bool showCandidatePopup_  = false;
     bool tempAsciiMode_       = false;
     bool stage1FromPending_   = false;
+    bool singleKanjiExpanded_ = false;
     int  charPos_             = 0;
     int  selectedIndex_       = 0;
     int  focusedSegmentIndex_ = 0;
 
     std::string                 rawInput_;
     std::string                 currentPreedit_;
+    std::string                 preSingleKanjiWord_;
     std::vector<ViterbiSegment> currentSegments_;
     std::set<int>               forcedBoundaries_;
     ImeMode                     currentMode_ = ImeMode::INPUTTING;

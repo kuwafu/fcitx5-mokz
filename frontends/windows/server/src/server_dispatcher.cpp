@@ -29,6 +29,7 @@ static_assert(static_cast<std::uint16_t>(ipc::KeyCode::F10) == static_cast<std::
 static_assert(static_cast<std::uint8_t>(ipc::kModShift) == static_cast<std::uint8_t>(mokz::KeyMod_Shift));
 static_assert(static_cast<std::uint8_t>(ipc::kModCtrl) == static_cast<std::uint8_t>(mokz::KeyMod_Ctrl));
 static_assert(static_cast<std::uint8_t>(ipc::kModAlt) == static_cast<std::uint8_t>(mokz::KeyMod_Alt));
+static_assert(static_cast<std::uint8_t>(ipc::kModTab) == static_cast<std::uint8_t>(mokz::KeyMod_Tab));
 
 static_assert(static_cast<std::uint8_t>(ipc::ImeMode::Inputting) == static_cast<std::uint8_t>(mokz::ImeMode::INPUTTING));
 static_assert(static_cast<std::uint8_t>(ipc::ImeMode::ConvertStage1) == static_cast<std::uint8_t>(mokz::ImeMode::CONVERT_STAGE1));

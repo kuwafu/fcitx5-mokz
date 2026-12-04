@@ -101,6 +101,7 @@ private:
     void syncConversionModeCompartment(bool open) noexcept;
     void syncStateFromCompartments(bool allowCommit) noexcept;
     bool isContextKeyboardDisabled(ITfContext* pic) const noexcept;
+    bool isContextHardDisabled(ITfContext* pic) const noexcept;
 
     RawKeyInput buildRawKeyInput(WPARAM wParam, LPARAM lParam) const noexcept;
 

@@ -50,12 +50,16 @@ option(MOKZ_BUILD_FCITX5     "Build Linux Fcitx5 addon frontend"                
 option(MOKZ_BUILD_IPC        "Build mokz_ipc library (protocol + Win32 pipe)"    ON)
 option(MOKZ_BUILD_WIN_SERVER "Build Windows x64 mokz_server.exe"                 ${_MOKZ_DEFAULT_WIN_SERVER})
 option(MOKZ_BUILD_WIN_CLI    "Build Windows x64/x86 mokz_ipc_cli.exe"            ${_MOKZ_DEFAULT_WIN_CLI})
+option(MOKZ_BUILD_WIN_BENCH  "Build Windows x64 mokz_bench.exe"                  ${_MOKZ_DEFAULT_WIN_SERVER})
 option(MOKZ_BUILD_WIN_TSF    "Build Windows x64/x86 mokz_tsf_*.dll (TSF TIP)"    ${_MOKZ_DEFAULT_WIN_TSF})
 option(MOKZ_BUILD_TESTS      "Build unit and multithreaded tests"                ON)
 
-# Linux 向け再現ビルド用パス正規化とベースライン最適化フラグ
+# Linux / MinGW 向け再現ビルド用パス正規化とベースライン最適化フラグ
 if(NOT MSVC)
     add_compile_options("-ffile-prefix-map=${CMAKE_SOURCE_DIR}=.")
+    if(WIN32)
+        add_compile_definitions(_WIN32_WINNT=0x0A00 NOMINMAX WIN32_LEAN_AND_MEAN)
+    endif()
     if(CMAKE_BUILD_TYPE STREQUAL "Release" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
         add_compile_options(-O3 -march=x86-64-v2)
     endif()
@@ -97,6 +101,10 @@ endif()
 
 if(MOKZ_BUILD_WIN_CLI)
     add_subdirectory(frontends/windows/cli)
+endif()
+
+if(MOKZ_BUILD_WIN_BENCH)
+    add_subdirectory(frontends/windows/bench)
 endif()
 
 if(MOKZ_BUILD_IPC OR MOKZ_BUILD_WIN_TSF)

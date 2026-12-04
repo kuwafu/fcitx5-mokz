@@ -3,6 +3,8 @@
 #include "mokz/engine_runtime.hpp"
 #include "mokz/input/kana_utils.hpp"
 #include "mokz/nlp/engine_workspace.hpp"
+#include "mokz/nlp/en_jp_splitter.hpp"
+#include "mokz/nlp/number_converter.hpp"
 #include "mokz/nlp/pos_matrix.hpp"
 #include <algorithm>
 #include <cstdint>
@@ -124,7 +126,53 @@ public:
             const size_t eb = charOffsets[static_cast<size_t>(span.endChar)];
             const std::string spanText = preedit.substr(sb, eb - sb);
 
-            if (span.kind == SpanKind::Ascii || span.kind == SpanKind::Punct) {
+            if (span.kind == SpanKind::Ascii) {
+                // Issue #9: Shift+大文字起点の英日混在トークン（例: "GitHubwotsukau"）を自動分割し、
+                // 英語部分を ASCII 文節、後続ローマ字部分をかな変換文節として構築する
+                EnglishJapaneseSplitter::SplitResult splitRes;
+                if (EnglishJapaneseSplitter::splitMixedToken(spanText, runtime, ws, splitRes, false)) {
+                    const int engChars = static_cast<int>(splitRes.englishPart.size());
+                    const int engEnd   = span.startChar + engChars;
+                    result.push_back(ViterbiSegment{
+                        span.startChar, engEnd,
+                        splitRes.englishPart, splitRes.englishPart, splitRes.englishPart, ""
+                    });
+
+                    auto kanaSegs = convertKanaSpan(runtime, ws, splitRes.kanaPart, engEnd, {});
+                    if (kanaSegs.empty()) {
+                        result.push_back(ViterbiSegment{
+                            engEnd, span.endChar,
+                            splitRes.kanaPart, splitRes.kanaPart, splitRes.kanaPart, ""
+                        });
+                    } else {
+                        const int totalOrig = std::max(1, span.endChar - engEnd);
+                        const int totalKana = std::max(1, static_cast<int>(KanaUtils::countUtf8Chars(splitRes.kanaPart)));
+                        int curStart = engEnd;
+                        for (size_t si = 0; si < kanaSegs.size(); ++si) {
+                            auto& seg = kanaSegs[si];
+                            const int localEnd = std::clamp(seg.endChar - engEnd, 1, totalKana);
+                            int mappedEnd = (si + 1 == kanaSegs.size())
+                                                ? span.endChar
+                                                : std::clamp(engEnd + (localEnd * totalOrig) / totalKana,
+                                                             curStart + 1, span.endChar);
+                            if (mappedEnd <= curStart) mappedEnd = std::min(curStart + 1, span.endChar);
+                            seg.startChar = curStart;
+                            seg.endChar   = mappedEnd;
+                            curStart      = mappedEnd;
+                            result.push_back(std::move(seg));
+                        }
+                    }
+                    continue;
+                }
+
+                result.push_back(ViterbiSegment{
+                    span.startChar, span.endChar,
+                    spanText, spanText, spanText, ""
+                });
+                continue;
+            }
+
+            if (span.kind == SpanKind::Punct) {
                 result.push_back(ViterbiSegment{
                     span.startChar, span.endChar,
                     spanText, spanText, spanText, ""
@@ -207,6 +255,19 @@ private:
 
         const size_t numChars = charOffsets.size() - 1;
         if (numChars == 0) return {};
+
+        // 強制境界が無い場合、全体が複数桁複合漢数字（例: "いちまんごせんななひゃく"）または
+        // 複合漢数字＋助数詞（例: "いちまんごせんななひゃくえん"）であれば単一文節で一発変換する
+        if (fbVec.empty()) {
+            std::string primaryNum = NumberConverter::primarySurfaceForSegment(preedit);
+            if (!primaryNum.empty()) {
+                return {ViterbiSegment{
+                    baseCharOffset,
+                    baseCharOffset + static_cast<int>(numChars),
+                    std::move(primaryNum), preedit, preedit, ""
+                }};
+            }
+        }
 
         auto makeFallback = [&]() -> std::vector<ViterbiSegment> {
             return {ViterbiSegment{
@@ -322,6 +383,96 @@ private:
             if (!merged) {
                 chunks.push_back(seg);
             }
+        }
+
+        // Issue #10: 複数桁の漢数字断片（例: [1][万][5][戦][7][百]）を単一文節へ統合
+        if (chunks.size() >= 2) {
+            std::vector<RawSegment> numMerged;
+            numMerged.reserve(chunks.size());
+            for (size_t i = 0; i < chunks.size();) {
+                size_t bestEnd = i;
+                NumberConverter::ParsedNumber bestParsed{};
+                std::string bestStem;
+                if (chunks[i].suffixWord.empty()) {
+                    std::string accumYomi = chunks[i].yomi;
+                    for (size_t j = i + 1; j < chunks.size(); ++j) {
+                        if (localFbSet.count(chunks[j].startChar) != 0) break;
+                        const std::string& nextStem =
+                            chunks[j].stemYomi.empty() ? chunks[j].yomi : chunks[j].stemYomi;
+                        std::string candidateStem = accumYomi + nextStem;
+                        NumberConverter::ParsedNumber parsed{};
+                        if (NumberConverter::parseMultiDigitKanjiCompound(candidateStem, parsed)) {
+                            bestEnd    = j;
+                            bestParsed = parsed;
+                            bestStem   = std::move(candidateStem);
+                        }
+                        if (!chunks[j].suffixWord.empty()) break;
+                        accumYomi += chunks[j].yomi;
+                    }
+                }
+                if (bestEnd > i) {
+                    RawSegment mergedSeg{};
+                    mergedSeg.startChar  = chunks[i].startChar;
+                    mergedSeg.endChar    = chunks[bestEnd].endChar;
+                    mergedSeg.stemYomi   = bestStem;
+                    mergedSeg.suffixWord = chunks[bestEnd].suffixWord;
+                    mergedSeg.yomi       = bestStem;
+                    for (size_t k = i; k <= bestEnd; ++k) {
+                        if (k == i) mergedSeg.yomi = chunks[k].yomi;
+                        else mergedSeg.yomi += chunks[k].yomi;
+                    }
+                    mergedSeg.word = NumberConverter::formatKanjiPositional(
+                                         bestParsed.value, bestParsed.explicitIchiSen) +
+                                     mergedSeg.suffixWord;
+                    mergedSeg.pos  = chunks[bestEnd].pos;
+                    numMerged.push_back(std::move(mergedSeg));
+                    i = bestEnd + 1;
+                } else {
+                    numMerged.push_back(std::move(chunks[i]));
+                    ++i;
+                }
+            }
+            chunks = std::move(numMerged);
+        }
+
+        // Issue #10: 数詞文節＋助数詞文節（例: [1][話], [3][話], [一万五千七百][円です]）を統合
+        if (chunks.size() >= 2) {
+            std::vector<RawSegment> counterMerged;
+            counterMerged.reserve(chunks.size());
+            for (size_t i = 0; i < chunks.size(); ++i) {
+                if (i + 1 < chunks.size() &&
+                    localFbSet.count(chunks[i + 1].startChar) == 0 &&
+                    chunks[i].suffixWord.empty() &&
+                    NumberConverter::isNumericSurface(chunks[i].word))
+                {
+                    const std::string& nextStem =
+                        chunks[i + 1].stemYomi.empty() ? chunks[i + 1].yomi : chunks[i + 1].stemYomi;
+                    if (NumberConverter::isKnownCounter(nextStem)) {
+                        const std::string combinedStem = chunks[i].yomi + nextStem;
+                        NumberConverter::ParsedNumeralWithCounter wc{};
+                        if (NumberConverter::parseNumeralWithCounter(combinedStem, wc)) {
+                            RawSegment mergedSeg{};
+                            mergedSeg.startChar  = chunks[i].startChar;
+                            mergedSeg.endChar    = chunks[i + 1].endChar;
+                            mergedSeg.yomi       = chunks[i].yomi + chunks[i + 1].yomi;
+                            mergedSeg.stemYomi   = combinedStem;
+                            mergedSeg.suffixWord = chunks[i + 1].suffixWord;
+                            std::string primary  = NumberConverter::primarySurfaceForSegment(combinedStem);
+                            if (!primary.empty()) {
+                                mergedSeg.word = std::move(primary) + mergedSeg.suffixWord;
+                            } else {
+                                mergedSeg.word = chunks[i].word + chunks[i + 1].word;
+                            }
+                            mergedSeg.pos = chunks[i + 1].pos;
+                            counterMerged.push_back(std::move(mergedSeg));
+                            ++i;
+                            continue;
+                        }
+                    }
+                }
+                counterMerged.push_back(std::move(chunks[i]));
+            }
+            chunks = std::move(counterMerged);
         }
 
         std::vector<ViterbiSegment> segments;

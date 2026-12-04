@@ -76,13 +76,15 @@ inline constexpr std::uint32_t kTfModIgnoreAllModifier = 0x0400u; // TF_MOD_IGNO
 
 // DLL 側にキャッシュする最小ミラー状態（OnTestKeyDown の IPC 省略用）
 struct LocalMirrorState {
-    bool          imeOpen            = false;
-    bool          hasComposition     = false;
-    ipc::ImeMode  mode               = ipc::ImeMode::Inputting;
-    bool          candidateVisible   = false;
-    bool          tempAsciiMode      = false;
-    std::uint32_t charPos            = 0;
-    std::uint32_t activeSegmentIndex = 0;
+    bool          imeOpen               = false;
+    bool          hasComposition        = false;
+    ipc::ImeMode  mode                  = ipc::ImeMode::Inputting;
+    bool          candidateVisible      = false;
+    bool          tempAsciiMode         = false;
+    std::uint32_t charPos               = 0;
+    std::uint32_t activeSegmentIndex    = 0;
+    bool          singleKanjiExpanded   = false;
+    bool          sawSingleKanjiTrigger = false;
 
     // タスクバー表示・モード判定用の実効日本語入力状態（一時英語入力中は false =「A」）
     bool effectiveImeOpen() const noexcept {
@@ -90,21 +92,40 @@ struct LocalMirrorState {
     }
 
     void updateFromSnapshot(const ipc::SessionSnapshot& snap) noexcept {
+        const std::uint32_t prevActiveSeg = activeSegmentIndex;
         hasComposition     = snap.hasComposition;
         mode               = snap.mode;
         candidateVisible   = snap.candidates.visible;
         tempAsciiMode      = snap.tempAsciiMode;
         charPos            = snap.charPos;
         activeSegmentIndex = snap.activeSegmentIndex;
+
+        // Issue #15: IPC v1 ワイヤー互換を維持したまま「単漢字...」展開遷移を検知する
+        if (!snap.hasComposition || snap.mode != ipc::ImeMode::ConvertStage2 ||
+            !snap.candidates.visible || snap.candidates.items.empty()) {
+            singleKanjiExpanded   = false;
+            sawSingleKanjiTrigger = false;
+        } else if (snap.candidates.items.back() == "\xE5\x8D\x98\xE6\xBC\xA2\xE5\xAD\x97...") {
+            singleKanjiExpanded   = false;
+            sawSingleKanjiTrigger = true;
+        } else if (sawSingleKanjiTrigger && snap.activeSegmentIndex == prevActiveSeg) {
+            singleKanjiExpanded   = true;
+            sawSingleKanjiTrigger = false;
+        } else if (snap.activeSegmentIndex != prevActiveSeg) {
+            singleKanjiExpanded   = false;
+            sawSingleKanjiTrigger = false;
+        }
     }
 
     void clearComposition() noexcept {
-        hasComposition     = false;
-        mode               = ipc::ImeMode::Inputting;
-        candidateVisible   = false;
-        tempAsciiMode      = false;
-        charPos            = 0;
-        activeSegmentIndex = 0;
+        hasComposition        = false;
+        mode                  = ipc::ImeMode::Inputting;
+        candidateVisible      = false;
+        tempAsciiMode         = false;
+        singleKanjiExpanded   = false;
+        sawSingleKanjiTrigger = false;
+        charPos               = 0;
+        activeSegmentIndex    = 0;
     }
 };
 
@@ -135,7 +156,8 @@ struct RawKeyInput {
     bool          ctrlDown    = false;
     bool          altDown     = false;
     bool          winDown     = false;
-    std::uint32_t unicodeChar = 0; // ToUnicodeEx で解決された文字（非印字時は 0）
+    std::uint32_t unicodeChar = 0;     // ToUnicodeEx で解決された文字（非印字時は 0）
+    bool          tabDown     = false; // Issue #14: GetKeyState(VK_TAB) < 0（Tab 物理押下中）
 };
 
 enum class KeyDecision : std::uint8_t {

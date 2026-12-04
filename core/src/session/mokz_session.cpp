@@ -1,5 +1,7 @@
 #include "mokz/session/mokz_session.hpp"
 #include "mokz/input/kana_utils.hpp"
+#include "mokz/nlp/en_jp_splitter.hpp"
+#include "mokz/nlp/number_converter.hpp"
 #include "mokz/session/candidate_builder.hpp"
 #include <algorithm>
 
@@ -24,6 +26,93 @@ bool MokzSession::isCurrentSelectionWhole() const noexcept {
         return currentCandidateIsWhole_[static_cast<size_t>(selectedIndex_)];
     }
     return false;
+}
+
+bool MokzSession::isSingleKanjiTriggerIndex(int idx) const noexcept {
+    if (singleKanjiExpanded_) return false;
+    if (idx < 0 || idx >= static_cast<int>(currentSegmentCandidates_.size())) return false;
+    return currentSegmentCandidates_[static_cast<size_t>(idx)] == CandidateBuilder::kSingleKanjiTriggerLabel;
+}
+
+bool MokzSession::isGridColumnNavigationActive() const noexcept {
+    // 表示側 (computeCandidateGridLayout / isCandidateGridExpanded) と完全一致する判定条件:
+    // 候補ポップアップが表示中かつ総候補数が 1 列 (9 件) を超えており、
+    // 2 列目以降へ進んでいるか「単漢字...」展開中の場合に複数列グリッド列移動を有効化する。
+    const int count = static_cast<int>(currentSegmentCandidates_.size());
+    if (!showCandidatePopup_ || count <= CANDIDATE_PAGE_SIZE) {
+        return false;
+    }
+    if (singleKanjiExpanded_) {
+        return true;
+    }
+    const int sel = std::clamp(selectedIndex_, 0, count - 1);
+    return sel >= CANDIDATE_PAGE_SIZE;
+}
+
+bool MokzSession::expandSingleKanjiCandidates() {
+    if (currentSegments_.empty()) return false;
+    std::vector<std::string> expanded;
+    std::vector<int>         lengths;
+    std::vector<bool>        wholes;
+    CandidateBuilder::buildSingleKanjiCandidates(
+        runtime_, currentSegments_, focusedSegmentIndex_, expanded, lengths, wholes);
+    if (expanded.empty()) return false;
+
+    currentSegmentCandidates_ = std::move(expanded);
+    candidateCharLengths_     = std::move(lengths);
+    currentCandidateIsWhole_  = std::move(wholes);
+    singleKanjiExpanded_      = true;
+    selectedIndex_            = 0;
+    showCandidatePopup_       = true;
+    if (focusedSegmentIndex_ >= 0 &&
+        focusedSegmentIndex_ < static_cast<int>(currentSegments_.size())) {
+        preSingleKanjiWord_ = currentSegments_[static_cast<size_t>(focusedSegmentIndex_)].word;
+        currentSegments_[static_cast<size_t>(focusedSegmentIndex_)].word = currentSegmentCandidates_[0];
+        currentSegments_[static_cast<size_t>(focusedSegmentIndex_)].candidateIndex = 0;
+    }
+    return true;
+}
+
+bool MokzSession::tryAutoSplitTempAsciiToJapanese() {
+    if (!tempAsciiMode_ || currentMode_ != ImeMode::INPUTTING || charPos_ <= 0) {
+        return false;
+    }
+    const size_t cursorByte = KanaUtils::charIndexToByteOffset(currentPreedit_, charPos_);
+    if (cursorByte < 4 || cursorByte > currentPreedit_.size()) {
+        return false;
+    }
+
+    // カーソル直前の連続する印字可能 ASCII トークン（空白・非 ASCII で区切られる）を抽出
+    size_t tokenStart = cursorByte;
+    while (tokenStart > 0) {
+        const unsigned char c = static_cast<unsigned char>(currentPreedit_[tokenStart - 1]);
+        if (c >= 0x21u && c <= 0x7Eu) {
+            --tokenStart;
+        } else {
+            break;
+        }
+    }
+    const std::string_view token(currentPreedit_.data() + tokenStart, cursorByte - tokenStart);
+    if (token.size() < 4) return false;
+
+    EnglishJapaneseSplitter::SplitResult splitRes;
+    if (!EnglishJapaneseSplitter::splitMixedToken(token, runtime_, workspace_, splitRes, true)) {
+        return false;
+    }
+
+    const size_t romajiByteStart = tokenStart + splitRes.splitByteOffset;
+    const size_t romajiByteLen   = cursorByte - romajiByteStart;
+    if (romajiByteLen == 0) return false;
+
+    currentPreedit_.replace(romajiByteStart, romajiByteLen, splitRes.kanaPart);
+    const int removedChars = static_cast<int>(romajiByteLen); // 純粋 ASCII なので 1 byte == 1 char
+    const int addedChars   = static_cast<int>(KanaUtils::countUtf8Chars(splitRes.kanaPart));
+    charPos_               = std::max(0, charPos_ - removedChars + addedChars);
+
+    tempAsciiMode_ = false;
+    romajiConverter_.clear();
+    updateInputtingSuggestions();
+    return true;
 }
 
 std::string MokzSession::makeInputtingDisplayText() const {
@@ -53,6 +142,11 @@ std::vector<ViterbiSegment> MokzSession::segmentCurrentPreedit() {
         const auto commitExact = runtime_.history().getCommitExact(currentPreedit_);
         if (!commitExact.empty()) {
             bestWord = commitExact.front();
+        } else {
+            std::string primaryNum = NumberConverter::primarySurfaceForSegment(currentPreedit_);
+            if (!primaryNum.empty()) {
+                bestWord = std::move(primaryNum);
+            }
         }
     }
 
@@ -156,8 +250,11 @@ std::string MokzSession::makeDisplayedTextForCommit() const {
     const bool hasSelectedCandidate =
         !currentSegmentCandidates_.empty() && selectedIndex_ >= 0 &&
         selectedIndex_ < static_cast<int>(currentSegmentCandidates_.size());
-    const std::string chosen =
+    std::string chosen =
         hasSelectedCandidate ? currentSegmentCandidates_[static_cast<size_t>(selectedIndex_)] : std::string();
+    if (chosen == CandidateBuilder::kSingleKanjiTriggerLabel) {
+        chosen.clear();
+    }
 
     if (currentMode_ == ImeMode::INPUTTING) {
         display = makeInputtingDisplayText();
@@ -192,8 +289,9 @@ SessionOutput MokzSession::snapshot(bool consumed, std::string committedText) co
     out.consumed       = consumed;
     out.mode           = currentMode_;
     out.hasComposition = hasComposition();
-    out.committedText  = std::move(committedText);
-    out.tempAsciiMode  = tempAsciiMode_;
+    out.committedText       = std::move(committedText);
+    out.tempAsciiMode       = tempAsciiMode_;
+    out.singleKanjiExpanded = singleKanjiExpanded_;
 
     const std::string& pending = romajiConverter_.pending();
 
@@ -229,6 +327,9 @@ SessionOutput MokzSession::snapshot(bool consumed, std::string committedText) co
             selectedIndex_ >= 0 &&
             selectedIndex_ < static_cast<int>(currentSegmentCandidates_.size())) {
             chosen = currentSegmentCandidates_[static_cast<size_t>(selectedIndex_)];
+            if (chosen == CandidateBuilder::kSingleKanjiTriggerLabel) {
+                chosen.clear();
+            }
         }
 
         const int totalChars = static_cast<int>(KanaUtils::countUtf8Chars(currentPreedit_));
@@ -455,6 +556,8 @@ void MokzSession::cancelConversionToInputting() {
     selectedIndex_       = 0;
     segmentEdited_       = false;
     stage1FromPending_   = false;
+    singleKanjiExpanded_ = false;
+    preSingleKanjiWord_.clear();
     currentMode_         = ImeMode::INPUTTING;
     const int totalChars = static_cast<int>(KanaUtils::countUtf8Chars(currentPreedit_));
     charPos_             = std::clamp(charPos_, 0, totalChars);
@@ -477,6 +580,8 @@ void MokzSession::resetInternal() {
     showCandidatePopup_  = false;
     tempAsciiMode_       = false;
     stage1FromPending_   = false;
+    singleKanjiExpanded_ = false;
+    preSingleKanjiWord_.clear();
     currentMode_         = ImeMode::INPUTTING;
 }
 
@@ -495,6 +600,8 @@ void MokzSession::enterTempAsciiWithUppercase(char c) {
         selectedIndex_       = 0;
         segmentEdited_       = false;
         stage1FromPending_   = false;
+        singleKanjiExpanded_ = false;
+        preSingleKanjiWord_.clear();
         showCandidatePopup_  = false;
         romajiConverter_.clear();
 
@@ -527,6 +634,8 @@ void MokzSession::startViterbiConversion() {
     selectedIndex_       = 0;
     segmentEdited_       = false;
     stage1FromPending_   = false;
+    singleKanjiExpanded_ = false;
+    preSingleKanjiWord_.clear();
 
     currentSegments_ = segmentCurrentPreedit();
     if (!currentSegments_.empty()) {
@@ -580,7 +689,9 @@ std::string MokzSession::commitCurrentSelection() {
         }
     }
     const std::string chosen = (!currentSegmentCandidates_.empty() && selectedIndex_ >= 0 &&
-                                selectedIndex_ < static_cast<int>(currentSegmentCandidates_.size()))
+                                selectedIndex_ < static_cast<int>(currentSegmentCandidates_.size()) &&
+                                currentSegmentCandidates_[static_cast<size_t>(selectedIndex_)] !=
+                                    CandidateBuilder::kSingleKanjiTriggerLabel)
                                    ? currentSegmentCandidates_[static_cast<size_t>(selectedIndex_)]
                                    : currentSegments_[static_cast<size_t>(focusedSegmentIndex_)].word;
 
@@ -619,6 +730,10 @@ SessionOutput MokzSession::selectCandidate(int index) {
     if (index < 0 || index >= static_cast<int>(currentSegmentCandidates_.size())) {
         return snapshot(false);
     }
+    if (currentMode_ == ImeMode::CONVERT_STAGE2 && isSingleKanjiTriggerIndex(index)) {
+        (void)expandSingleKanjiCandidates();
+        return snapshot(true);
+    }
     selectedIndex_ = index;
     std::string committed;
     if (currentMode_ == ImeMode::INPUTTING || currentMode_ == ImeMode::CONVERT_STAGE1) {
@@ -644,6 +759,7 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
     const bool hasShift = ev.hasShift();
     const bool hasCtrl  = ev.hasCtrl();
     const bool hasAlt   = ev.hasAlt();
+    const bool hasTab   = ev.hasTab();
 
     const bool isSpace     = (ev.code == KeyCode::Space);
     const bool isEnter     = (ev.code == KeyCode::Enter);
@@ -672,8 +788,9 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
             (ev.ascii >= 'a' && ev.ascii <= 'z') ? (ev.ascii - 'a' + 'A') : ev.ascii);
     }
 
+    // Issue #14: 単体数字キーでの候補番号選択を廃止し、Tab+1..9 同時押し限定とする
     int digitSelectIndex = -1;
-    if (!hasCtrl && !hasAlt && !hasShift && isPrintable &&
+    if (hasTab && !hasCtrl && !hasAlt && !hasShift && isPrintable &&
         ev.ascii >= '1' && ev.ascii <= '9') {
         digitSelectIndex = static_cast<int>(ev.ascii - '1');
     }
@@ -842,14 +959,29 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
                 return snapshot(true);
             }
 
-            if (!hasCtrl && !hasAlt && isPrintable) {
+            if (!hasCtrl && !hasAlt && !hasTab && isPrintable) {
                 const char buf[2] = {ev.ascii, '\0'};
                 insertConfirmedAtCursor(std::string_view(buf, 1));
                 rawInput_ += ev.ascii;
+                if (ev.ascii >= 'a' && ev.ascii <= 'z') {
+                    // Issue #9: Shift+大文字起点の英語部分＋後続日本語ローマ字の境界を自動判別
+                    (void)tryAutoSplitTempAsciiToJapanese();
+                }
                 return snapshot(true);
             }
 
             return snapshot(false);
+        }
+
+        // Issue #14: INPUTTING 予測候補表示中の Tab+1..9 同時押しで直接選択確定
+        if (digitSelectIndex >= 0 && showCandidatePopup_ && !currentSegmentCandidates_.empty()) {
+            const int pageOffset = (selectedIndex_ / CANDIDATE_PAGE_SIZE) * CANDIDATE_PAGE_SIZE;
+            const int targetIdx  = pageOffset + digitSelectIndex;
+            if (targetIdx < static_cast<int>(currentSegmentCandidates_.size())) {
+                selectedIndex_ = targetIdx;
+                return snapshot(true, commitStage1Selection());
+            }
+            return snapshot(true);
         }
 
         // Tab は予測候補リストの選択移動（CONVERT_STAGE1）のみ行い、自動文節変換には移行しない
@@ -916,7 +1048,7 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
             return snapshot(true);
         }
 
-        if (!hasCtrl && !hasAlt && isPrintable) {
+        if (!hasCtrl && !hasAlt && !hasTab && isPrintable) {
             rawInput_ += ev.ascii;
             auto res = romajiConverter_.feed(ev.ascii);
             if (!res.committedKana.empty()) {
@@ -954,6 +1086,7 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
                 selectedIndex_ = targetIdx;
                 return snapshot(true, commitStage1Selection());
             }
+            return snapshot(true);
         }
 
         if ((isPageDown || isPageUp) && !currentSegmentCandidates_.empty()) {
@@ -992,6 +1125,13 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
             return snapshot(true);
         }
 
+        if ((isLeft || isRight) && !hasShift && !hasCtrl && !hasAlt && isGridColumnNavigationActive()) {
+            const int count = static_cast<int>(currentSegmentCandidates_.size());
+            const int delta = isRight ? CANDIDATE_PAGE_SIZE : -CANDIDATE_PAGE_SIZE;
+            selectedIndex_  = std::clamp(selectedIndex_ + delta, 0, count - 1);
+            return snapshot(true);
+        }
+
         if (isEnter || isRight) {
             return snapshot(true, commitStage1Selection());
         }
@@ -1008,7 +1148,7 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
             return snapshot(true);
         }
 
-        if (!hasCtrl && !hasAlt && isPrintable) {
+        if (!hasCtrl && !hasAlt && !hasTab && isPrintable) {
             // 確定前の次文字入力時は選択中候補をその場で強制確定し、新しい文字から新規 INPUTTING を開始する
             std::string committed = commitStage1Selection();
             rawInput_ += ev.ascii;
@@ -1056,9 +1196,14 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
             const int pageOffset = (selectedIndex_ / CANDIDATE_PAGE_SIZE) * CANDIDATE_PAGE_SIZE;
             const int targetIdx  = pageOffset + digitSelectIndex;
             if (targetIdx < static_cast<int>(currentSegmentCandidates_.size())) {
+                if (isSingleKanjiTriggerIndex(targetIdx)) {
+                    (void)expandSingleKanjiCandidates();
+                    return snapshot(true);
+                }
                 selectedIndex_ = targetIdx;
                 return snapshot(true, commitCurrentSelection());
             }
+            return snapshot(true);
         }
 
         if ((isPageDown || isPageUp) && !currentSegmentCandidates_.empty()) {
@@ -1066,7 +1211,7 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
             const int delta = isPageDown ? CANDIDATE_PAGE_SIZE : -CANDIDATE_PAGE_SIZE;
             selectedIndex_  = std::clamp(
                 selectedIndex_ + delta, 0, static_cast<int>(currentSegmentCandidates_.size()) - 1);
-            if (!currentSegments_.empty()) {
+            if (!currentSegments_.empty() && !isSingleKanjiTriggerIndex(selectedIndex_)) {
                 segmentEdited_ = true;
                 auto& seg          = currentSegments_[static_cast<size_t>(focusedSegmentIndex_)];
                 seg.word           = currentSegmentCandidates_[static_cast<size_t>(selectedIndex_)];
@@ -1104,6 +1249,8 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
                 return snapshot(true);
             }
             segmentEdited_       = true;
+            singleKanjiExpanded_ = false;
+            preSingleKanjiWord_.clear();
             focusedSegmentIndex_ = std::clamp(
                 focusedSegmentIndex_, 0, static_cast<int>(currentSegments_.size()) - 1);
             auto& seg            = currentSegments_[static_cast<size_t>(focusedSegmentIndex_)];
@@ -1152,7 +1299,10 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
             return snapshot(true);
         }
 
-        // 左右: 縦棒キャレットは末尾に固定したまま、変換対象のアクティブ文節のみ左端から文節単位で選択移動
+        // 左右:
+        // - 複数列グリッド表示中（総候補数 > 9 で 2 列目以降、または「単漢字...」展開中）は
+        //   次の列 / 前の列の同じ行 (selectedIndex ± 9、先頭/末尾クランプ) へ移動する。
+        // - 1 列表示時は従来通りアクティブ文節を文節単位で選択移動する。
         if ((isLeft || isRight) && !hasShift && !hasCtrl && !hasAlt && !currentSegments_.empty()) {
             tempAsciiMode_ = false;
             if (!romajiConverter_.pending().empty()) {
@@ -1162,7 +1312,21 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
                 return snapshot(true);
             }
 
-            if (selectedIndex_ >= 0 && selectedIndex_ < static_cast<int>(currentSegmentCandidates_.size())) {
+            if (isGridColumnNavigationActive()) {
+                const int count = static_cast<int>(currentSegmentCandidates_.size());
+                const int delta = isRight ? CANDIDATE_PAGE_SIZE : -CANDIDATE_PAGE_SIZE;
+                selectedIndex_  = std::clamp(selectedIndex_ + delta, 0, count - 1);
+                if (!isSingleKanjiTriggerIndex(selectedIndex_)) {
+                    segmentEdited_     = true;
+                    auto& seg          = currentSegments_[static_cast<size_t>(focusedSegmentIndex_)];
+                    seg.word           = currentSegmentCandidates_[static_cast<size_t>(selectedIndex_)];
+                    seg.candidateIndex = selectedIndex_;
+                }
+                return snapshot(true);
+            }
+
+            if (selectedIndex_ >= 0 && selectedIndex_ < static_cast<int>(currentSegmentCandidates_.size()) &&
+                !isSingleKanjiTriggerIndex(selectedIndex_)) {
                 auto& curSeg          = currentSegments_[static_cast<size_t>(focusedSegmentIndex_)];
                 curSeg.word           = currentSegmentCandidates_[static_cast<size_t>(selectedIndex_)];
                 curSeg.candidateIndex = selectedIndex_;
@@ -1174,6 +1338,8 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
 
             if (newFocused != focusedSegmentIndex_) {
                 focusedSegmentIndex_ = newFocused;
+                singleKanjiExpanded_ = false;
+                preSingleKanjiWord_.clear();
                 auto& targetSeg = currentSegments_[static_cast<size_t>(focusedSegmentIndex_)];
                 const std::string savedWord = targetSeg.word;
                 selectedIndex_ = 0;
@@ -1201,15 +1367,17 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
             }
             if (!currentSegmentCandidates_.empty()) {
                 selectedIndex_ = (selectedIndex_ + 1) % static_cast<int>(currentSegmentCandidates_.size());
-                if (selectedIndex_ < static_cast<int>(candidateCharLengths_.size())) {
-                    segmentEdited_ = true;
-                    resegmentFromFocused(
-                        candidateCharLengths_[static_cast<size_t>(selectedIndex_)],
-                        currentSegmentCandidates_[static_cast<size_t>(selectedIndex_)]);
-                }
-                if (focusedSegmentIndex_ >= 0 &&
-                    focusedSegmentIndex_ < static_cast<int>(currentSegments_.size())) {
-                    currentSegments_[static_cast<size_t>(focusedSegmentIndex_)].candidateIndex = selectedIndex_;
+                if (!isSingleKanjiTriggerIndex(selectedIndex_)) {
+                    if (selectedIndex_ < static_cast<int>(candidateCharLengths_.size())) {
+                        segmentEdited_ = true;
+                        resegmentFromFocused(
+                            candidateCharLengths_[static_cast<size_t>(selectedIndex_)],
+                            currentSegmentCandidates_[static_cast<size_t>(selectedIndex_)]);
+                    }
+                    if (focusedSegmentIndex_ >= 0 &&
+                        focusedSegmentIndex_ < static_cast<int>(currentSegments_.size())) {
+                        currentSegments_[static_cast<size_t>(focusedSegmentIndex_)].candidateIndex = selectedIndex_;
+                    }
                 }
                 showCandidatePopup_ = true;
             }
@@ -1227,15 +1395,17 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
             if (!currentSegmentCandidates_.empty()) {
                 const int n    = static_cast<int>(currentSegmentCandidates_.size());
                 selectedIndex_ = (selectedIndex_ - 1 + n) % n;
-                if (selectedIndex_ < static_cast<int>(candidateCharLengths_.size())) {
-                    segmentEdited_ = true;
-                    resegmentFromFocused(
-                        candidateCharLengths_[static_cast<size_t>(selectedIndex_)],
-                        currentSegmentCandidates_[static_cast<size_t>(selectedIndex_)]);
-                }
-                if (focusedSegmentIndex_ >= 0 &&
-                    focusedSegmentIndex_ < static_cast<int>(currentSegments_.size())) {
-                    currentSegments_[static_cast<size_t>(focusedSegmentIndex_)].candidateIndex = selectedIndex_;
+                if (!isSingleKanjiTriggerIndex(selectedIndex_)) {
+                    if (selectedIndex_ < static_cast<int>(candidateCharLengths_.size())) {
+                        segmentEdited_ = true;
+                        resegmentFromFocused(
+                            candidateCharLengths_[static_cast<size_t>(selectedIndex_)],
+                            currentSegmentCandidates_[static_cast<size_t>(selectedIndex_)]);
+                    }
+                    if (focusedSegmentIndex_ >= 0 &&
+                        focusedSegmentIndex_ < static_cast<int>(currentSegments_.size())) {
+                        currentSegments_[static_cast<size_t>(focusedSegmentIndex_)].candidateIndex = selectedIndex_;
+                    }
                 }
                 showCandidatePopup_ = true;
             }
@@ -1243,6 +1413,10 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
         }
 
         if (isEnter) {
+            if (isSingleKanjiTriggerIndex(selectedIndex_)) {
+                (void)expandSingleKanjiCandidates();
+                return snapshot(true);
+            }
             return snapshot(true, commitCurrentSelection());
         }
 
@@ -1250,6 +1424,24 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
             tempAsciiMode_ = false;
             if (!romajiConverter_.pending().empty()) {
                 romajiConverter_.clear();
+                return snapshot(true);
+            }
+            if (singleKanjiExpanded_) {
+                singleKanjiExpanded_ = false;
+                selectedIndex_       = 0;
+                if (focusedSegmentIndex_ >= 0 &&
+                    focusedSegmentIndex_ < static_cast<int>(currentSegments_.size()) &&
+                    !preSingleKanjiWord_.empty()) {
+                    currentSegments_[static_cast<size_t>(focusedSegmentIndex_)].word = preSingleKanjiWord_;
+                }
+                preSingleKanjiWord_.clear();
+                buildSegmentCandidateList();
+                if (!currentSegmentCandidates_.empty() &&
+                    focusedSegmentIndex_ >= 0 &&
+                    focusedSegmentIndex_ < static_cast<int>(currentSegments_.size())) {
+                    currentSegments_[static_cast<size_t>(focusedSegmentIndex_)].word = currentSegmentCandidates_[0];
+                    currentSegments_[static_cast<size_t>(focusedSegmentIndex_)].candidateIndex = 0;
+                }
                 return snapshot(true);
             }
             if (selectedIndex_ > 0) {
@@ -1272,7 +1464,7 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
             return snapshot(true);
         }
 
-        if (!hasCtrl && !hasAlt && isPrintable) {
+        if (!hasCtrl && !hasAlt && !hasTab && isPrintable) {
             // 確定前の次文字入力時は現在変換中のテキストを強制確定し、新しい文字から新規 INPUTTING を開始する
             std::string committed = commitCurrentSelection();
             rawInput_ += ev.ascii;
@@ -1294,6 +1486,7 @@ bool MokzSession::wouldConsume(const KeyEvent& ev) const noexcept {
     const bool hasShift = ev.hasShift();
     const bool hasCtrl  = ev.hasCtrl();
     const bool hasAlt   = ev.hasAlt();
+    const bool hasTab   = ev.hasTab();
 
     const bool isSpace     = (ev.code == KeyCode::Space);
     const bool isEnter     = (ev.code == KeyCode::Enter);
@@ -1316,8 +1509,9 @@ bool MokzSession::wouldConsume(const KeyEvent& ev) const noexcept {
         ((ev.ascii >= 'A' && ev.ascii <= 'Z') ||
          (hasShift && ev.ascii >= 'a' && ev.ascii <= 'z'));
 
+    // Issue #14: 単体数字キーでの候補番号選択を廃止し、Tab+1..9 同時押し限定とする
     int digitSelectIndex = -1;
-    if (!hasCtrl && !hasAlt && !hasShift && isPrintable &&
+    if (hasTab && !hasCtrl && !hasAlt && !hasShift && isPrintable &&
         ev.ascii >= '1' && ev.ascii <= '9') {
         digitSelectIndex = static_cast<int>(ev.ascii - '1');
     }
@@ -1329,13 +1523,6 @@ bool MokzSession::wouldConsume(const KeyEvent& ev) const noexcept {
 
     const bool hasText        = !currentPreedit_.empty() || !romajiConverter_.pending().empty();
     const bool hasCandidates  = !currentSegmentCandidates_.empty();
-    const int  candidateCount = static_cast<int>(currentSegmentCandidates_.size());
-
-    auto digitTargetValid = [&]() noexcept {
-        if (digitSelectIndex < 0 || !hasCandidates) return false;
-        const int pageOffset = (selectedIndex_ / CANDIDATE_PAGE_SIZE) * CANDIDATE_PAGE_SIZE;
-        return (pageOffset + digitSelectIndex) < candidateCount;
-    };
 
     if (isFnKey && hasText) return true;
 
@@ -1349,31 +1536,33 @@ bool MokzSession::wouldConsume(const KeyEvent& ev) const noexcept {
             if (isEnter && hasText) return true;
             if (isEscape) return hasText;
             if (isShiftUppercaseLetter) return true;
-            if (!hasCtrl && !hasAlt && isPrintable) return true;
+            if (!hasCtrl && !hasAlt && !hasTab && isPrintable) return true;
             return false;
         }
+        if (showCandidatePopup_ && digitSelectIndex >= 0 && hasCandidates) return true;
         if (isTab && hasText) return true;
         if ((isDown || isPageDown) && hasCandidates) return true;
         if (isSpace && hasText) return true;
         if (isEnter && hasText) return true;
         if (isEscape) return hasText;
         if (isShiftUppercaseLetter) return true;
-        if (!hasCtrl && !hasAlt && isPrintable) return true;
+        if (!hasCtrl && !hasAlt && !hasTab && isPrintable) return true;
         return false;
     }
 
     if (currentMode_ == ImeMode::CONVERT_STAGE1) {
         if (isPurgeKey && hasCandidates) return true;
-        if (digitTargetValid()) return true;
+        if (digitSelectIndex >= 0 && hasCandidates) return true;
         if ((isPageDown || isPageUp) && hasCandidates) return true;
         if (isBackSpace && !hasShift && !hasCtrl && !hasAlt) return true;
         if (isSpace) return true;
         if ((isTab && !hasShift) || isDown) return true;
         if ((isTab && hasShift) || isUp) return true;
+        if ((isLeft || isRight) && !hasShift && !hasCtrl && !hasAlt && isGridColumnNavigationActive()) return true;
         if (isEnter || isRight) return true;
         if (isEscape) return true;
         if (isShiftUppercaseLetter) return true;
-        if (!hasCtrl && !hasAlt && isPrintable) return true;
+        if (!hasCtrl && !hasAlt && !hasTab && isPrintable) return true;
         return false;
     }
 
@@ -1381,7 +1570,7 @@ bool MokzSession::wouldConsume(const KeyEvent& ev) const noexcept {
         const bool hasSegments = !currentSegments_.empty();
         if (isPurgeKey && hasCandidates) return true;
         if (!tempAsciiMode_ && romajiConverter_.pending().empty() &&
-            showCandidatePopup_ && digitTargetValid()) return true;
+            showCandidatePopup_ && digitSelectIndex >= 0 && hasCandidates) return true;
         if ((isPageDown || isPageUp) && hasCandidates) return true;
         if (isBackSpace && !hasShift && !hasCtrl && !hasAlt) return true;
         if (isDelete) return true;
@@ -1392,7 +1581,7 @@ bool MokzSession::wouldConsume(const KeyEvent& ev) const noexcept {
         if (isEnter) return true;
         if (isEscape) return true;
         if (isShiftUppercaseLetter) return true;
-        if (!hasCtrl && !hasAlt && isPrintable) return true;
+        if (!hasCtrl && !hasAlt && !hasTab && isPrintable) return true;
     }
 
     return false;

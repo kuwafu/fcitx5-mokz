@@ -1,6 +1,9 @@
 set(MOKZ_CORE_SOURCES
     src/engine_runtime.cpp
+    src/nlp/en_jp_splitter.cpp
+    src/nlp/number_converter.cpp
     src/nlp/single_kanji_dict.cpp
+    src/nlp/symbol_dict.cpp
     src/session/mokz_session.cpp
 )
 

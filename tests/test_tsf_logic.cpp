@@ -407,4 +407,150 @@ MOKZ_TEST(Issue4And6CompositionPreservingOpenCloseAndTempAsciiMirror) {
     EXPECT_TRUE(tempEn.effectiveImeOpen());
 }
 
+MOKZ_TEST(Issue8ShiftUppercaseFallback) {
+    KeyEvent outKey;
+
+    // ToUnicodeEx が 0 を返した Shift+A でも PassThrough にならず大文字で伝達されること
+    {
+        LocalMirrorState idle{true, false, ImeMode::Inputting, false};
+        RawKeyInput raw{'A', true, false, false, false, 0};
+        EXPECT_EQ(classifyKeyEvent(idle, raw, outKey), KeyDecision::EatLocallyThenKey);
+        EXPECT_EQ(outKey, (KeyEvent{KeyCode::PrintableAscii, kModShift, 'A'}));
+    }
+    {
+        LocalMirrorState conv{true, true, ImeMode::ConvertStage2, true};
+        RawKeyInput raw{'Z', true, false, false, false, 0};
+        EXPECT_EQ(classifyKeyEvent(conv, raw, outKey), KeyDecision::QueryServerTestKey);
+        EXPECT_EQ(outKey, (KeyEvent{KeyCode::PrintableAscii, kModShift, 'Z'}));
+    }
+}
+
+MOKZ_TEST(Issue14TabHeldDigitModifier) {
+    KeyEvent outKey;
+    LocalMirrorState comp{true, true, ImeMode::ConvertStage2, true};
+
+    // 単体数字キー ('1'..'9' / テンキー) には kModTab を付与しない
+    EXPECT_EQ(classifyKeyEvent(comp, RawKeyInput{'1', false, false, false, false, '1', false}, outKey),
+              KeyDecision::QueryServerTestKey);
+    EXPECT_EQ(outKey, (KeyEvent{KeyCode::PrintableAscii, kModNone, '1'}));
+
+    EXPECT_EQ(classifyKeyEvent(comp, RawKeyInput{kVkNumpad1 + 4, false, false, false, false, '5', false}, outKey),
+              KeyDecision::QueryServerTestKey);
+    EXPECT_EQ(outKey, (KeyEvent{KeyCode::PrintableAscii, kModNone, '5'}));
+
+    // Tab 物理押下中 (tabDown == true) の '1'..'9' / テンキーのみ kModTab を付与
+    EXPECT_EQ(classifyKeyEvent(comp, RawKeyInput{'3', false, false, false, false, '3', true}, outKey),
+              KeyDecision::QueryServerTestKey);
+    EXPECT_EQ(outKey, (KeyEvent{KeyCode::PrintableAscii, kModTab, '3'}));
+
+    EXPECT_EQ(classifyKeyEvent(comp, RawKeyInput{kVkNumpad1 + 8, false, false, false, false, '9', true}, outKey),
+              KeyDecision::QueryServerTestKey);
+    EXPECT_EQ(outKey, (KeyEvent{KeyCode::PrintableAscii, kModTab, '9'}));
+
+    // Shift 併用時は kModTab を付与しない
+    EXPECT_EQ(classifyKeyEvent(comp, RawKeyInput{'1', true, false, false, false, '!', true}, outKey),
+              KeyDecision::QueryServerTestKey);
+    EXPECT_EQ(outKey, (KeyEvent{KeyCode::PrintableAscii, kModShift, '!'}));
+}
+
+MOKZ_TEST(Issue15CandidateGridLayoutCompactWidthAndSingleKanjiMirror) {
+    // 1. グリッド展開レイアウト (1列 -> 2..4列×9行 / forceExpanded / 2グリッド目)
+    {
+        const auto g1 = computeCandidateGridLayout(7, 4, 9, 4);
+        EXPECT_FALSE(g1.expanded);
+        EXPECT_EQ(g1.columns, 1u);
+        EXPECT_EQ(g1.rows, 7u);
+
+        const auto g2 = computeCandidateGridLayout(25, 5, 9, 4);
+        EXPECT_FALSE(g2.expanded);
+        EXPECT_EQ(g2.columns, 1u);
+        EXPECT_EQ(g2.rows, 9u);
+
+        const auto g3 = computeCandidateGridLayout(25, 11, 9, 4);
+        EXPECT_TRUE(g3.expanded);
+        EXPECT_EQ(g3.columns, 3u);
+        EXPECT_EQ(g3.rows, 9u);
+        EXPECT_EQ(g3.activeCol, 1u);
+        EXPECT_EQ(g3.activeRow, 2u);
+
+        const auto g4 = computeCandidateGridLayout(50, 35, 9, 4);
+        EXPECT_TRUE(g4.expanded);
+        EXPECT_EQ(g4.columns, 4u);
+        EXPECT_EQ(g4.gridStart, 0u);
+        EXPECT_EQ(g4.gridEnd, 36u);
+
+        const auto g5 = computeCandidateGridLayout(50, 46, 9, 4);
+        EXPECT_TRUE(g5.expanded);
+        EXPECT_EQ(g5.columns, 2u);
+        EXPECT_EQ(g5.gridStart, 36u);
+        EXPECT_EQ(g5.gridEnd, 50u);
+
+        // 「単漢字...」展開直後 (selectedIndex = 0, forceExpanded = true)
+        const auto gSk = computeCandidateGridLayout(50, 0, 9, 4, /*forceExpanded=*/true);
+        EXPECT_TRUE(gSk.expanded);
+        EXPECT_EQ(gSk.columns, 4u);
+        EXPECT_EQ(gSk.activeCol, 0u);
+        EXPECT_EQ(gSk.activeRow, 0u);
+    }
+
+    // 2. コンパクト幅計算（1列 >= 140px、複数列 1列最小 80px / 最大 180px、全体最小 220px）
+    {
+        const CandidateWindowStyleMetrics m{};
+        const auto d1 = computeCandidatePopupDimensions(1, 9, 14, 60, m);
+        EXPECT_EQ(d1.colWidth, 140);
+        EXPECT_EQ(d1.popupWidth, 140);
+
+        const auto d4 = computeCandidatePopupDimensions(4, 9, 14, 65, m);
+        EXPECT_EQ(d4.colWidth, 80);
+        EXPECT_EQ(d4.popupWidth, 320);
+
+        const auto d2 = computeCandidatePopupDimensions(2, 9, 14, 60, m);
+        EXPECT_EQ(d2.popupWidth, 220);
+        EXPECT_EQ(d2.colWidth, 110);
+
+        const auto dMed = computeCandidatePopupDimensions(4, 9, 70, 65, m);
+        EXPECT_EQ(dMed.colWidth, 108);
+        EXPECT_EQ(dMed.popupWidth, 432);
+
+        const auto dLong = computeCandidatePopupDimensions(4, 9, 300, 65, m);
+        EXPECT_EQ(dLong.colWidth, 180);
+        EXPECT_EQ(dLong.popupWidth, 720);
+    }
+
+    // 3. 左右列移動計算 (+9 / -9 と末尾・先頭クランプ)
+    EXPECT_EQ(computeCandidateGridColumnMove(25, 0, true, 9), 9u);
+    EXPECT_EQ(computeCandidateGridColumnMove(25, 19, true, 9), 24u);
+    EXPECT_EQ(computeCandidateGridColumnMove(25, 10, false, 9), 1u);
+    EXPECT_EQ(computeCandidateGridColumnMove(25, 3, false, 9), 0u);
+
+    // 4. LocalMirrorState が IPC v1 ワイヤー互換のまま「単漢字...」展開を検知・解除できること
+    {
+        LocalMirrorState mirror;
+        mirror.imeOpen = true;
+
+        SessionSnapshot normalSnap;
+        normalSnap.hasComposition     = true;
+        normalSnap.mode               = ImeMode::ConvertStage2;
+        normalSnap.activeSegmentIndex = 0;
+        normalSnap.candidates.visible = true;
+        normalSnap.candidates.items   = {"あ", "ア", "単漢字..."};
+        mirror.updateFromSnapshot(normalSnap);
+        EXPECT_FALSE(mirror.singleKanjiExpanded);
+        EXPECT_TRUE(mirror.sawSingleKanjiTrigger);
+
+        SessionSnapshot expandedSnap;
+        expandedSnap.hasComposition     = true;
+        expandedSnap.mode               = ImeMode::ConvertStage2;
+        expandedSnap.activeSegmentIndex = 0;
+        expandedSnap.candidates.visible = true;
+        expandedSnap.candidates.items   = {"亜", "阿", "娃", "唖", "娃2", "阿2", "亜2", "圧", "握", "悪"};
+        mirror.updateFromSnapshot(expandedSnap);
+        EXPECT_TRUE(mirror.singleKanjiExpanded);
+
+        // Escape で通常リストへ復帰
+        mirror.updateFromSnapshot(normalSnap);
+        EXPECT_FALSE(mirror.singleKanjiExpanded);
+    }
+}
+
 MOKZ_TEST_MAIN()

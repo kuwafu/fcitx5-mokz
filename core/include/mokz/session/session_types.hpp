@@ -41,8 +41,9 @@ struct SessionOutput {
 
     int  charPos            = 0;
     int  preeditCursorByte  = 0;
-    int  activeSegmentIndex = 0;
-    bool tempAsciiMode      = false;
+    int  activeSegmentIndex  = 0;
+    bool tempAsciiMode       = false;
+    bool singleKanjiExpanded = false;
 };
 
 } // namespace mokz
