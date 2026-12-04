@@ -211,25 +211,35 @@ int scoreEnglishPrefix(std::string_view eng) noexcept {
         score += 40;
     }
 
-    // 内部大文字 (CamelCase: GitHub, MacOS, WinUI, PowerShell 等) や数字混在 (Windows11, Win32 等)
+    // 内部大文字 (CamelCase: GitHub, MacOS, WinUI, PowerShell 等)、全大文字頭字語 (UI, AI, UX, OS, API 等)、
+    // 数字混在 (Windows11, Win32 等) を評価
     bool hasInternalUpper = false;
     bool hasDigitOrSym    = false;
     bool hasNonRomajiPair = false;
-    for (size_t i = 1; i < eng.size(); ++i) {
+    bool allUpperOrDigit  = (eng.size() >= 2);
+    size_t upperCount     = 0;
+    for (size_t i = 0; i < eng.size(); ++i) {
         const unsigned char c = static_cast<unsigned char>(eng[i]);
-        if (c >= 'A' && c <= 'Z') hasInternalUpper = true;
-        if ((c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.' || c == '+' || c == '#') {
-            hasDigitOrSym = true;
-        }
-        const char prev = static_cast<char>(std::tolower(static_cast<unsigned char>(eng[i - 1])));
-        const char curr = static_cast<char>(std::tolower(c));
-        if (!isVowel(prev) && !isVowel(curr) && prev != 'n' && prev != curr &&
-            !(curr == 'y' || curr == 'h')) {
-            hasNonRomajiPair = true;
+        const bool isUpper    = (c >= 'A' && c <= 'Z');
+        const bool isDigit    = (c >= '0' && c <= '9');
+        if (isUpper) ++upperCount;
+        if (!(isUpper || isDigit)) allUpperOrDigit = false;
+        if (i >= 1) {
+            if (isUpper) hasInternalUpper = true;
+            if (isDigit || c == '_' || c == '-' || c == '.' || c == '+' || c == '#') {
+                hasDigitOrSym = true;
+            }
+            const char prev = static_cast<char>(std::tolower(static_cast<unsigned char>(eng[i - 1])));
+            const char curr = static_cast<char>(std::tolower(c));
+            if (!isVowel(prev) && !isVowel(curr) && prev != 'n' && prev != curr &&
+                !(curr == 'y' || curr == 'h')) {
+                hasNonRomajiPair = true;
+            }
         }
     }
 
     if (hasInternalUpper) score += 25;
+    if (allUpperOrDigit && upperCount >= 2) score += 25;
     if (hasDigitOrSym)    score += 25;
     if (hasNonRomajiPair) score += 15;
 

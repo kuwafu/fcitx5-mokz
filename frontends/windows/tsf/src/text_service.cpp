@@ -301,6 +301,7 @@ STDMETHODIMP CTextService::Deactivate() {
         }
         sessionId_ = 0;
         mirror_.clearComposition();
+        hasLastTestedKey_ = false;
 
         composition_.reset();
         focusedContext_.reset();
@@ -782,12 +783,20 @@ STDMETHODIMP CTextService::OnChange(REFGUID rguid) {
         if (::IsEqualGUID(rguid, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE)) {
             bool open = false;
             if (readKeyboardOpenClose(open)) {
+                // 一時英数モード遷移に伴う自身の OPENCLOSE=0 書込の非同期エコーで
+                // ユーザーの手動 imeOpen 状態を OFF 上書きしないよう保護する。
+                if (!open && mirror_.tempAsciiMode && mirror_.hasComposition) {
+                    return S_OK;
+                }
                 applyExternalImeOpenChange(open, true);
             }
         } else if (::IsEqualGUID(rguid, guids::kCompartmentInputModeConversion)) {
             LONG conv = 0;
             if (readConversionMode(conv)) {
                 const bool open = (static_cast<std::uint32_t>(conv) & kConvModeNative) != 0u;
+                if (!open && mirror_.tempAsciiMode && mirror_.hasComposition) {
+                    return S_OK;
+                }
                 applyExternalImeOpenChange(open, false);
             }
         }
@@ -806,6 +815,14 @@ STDMETHODIMP CTextService::OnCompositionTerminated(TfEditCookie, ITfComposition*
         if (endingComposition_) {
             return S_OK;
         }
+        if (syncingCompartments_) {
+            // コンパートメント書換え中（一時英数モード遷移等）にホストが既存 Composition を閉じた場合は
+            // セッション・ミラーを破棄せず、直後の EditSession (scheduleApplySnapshot) で未確定を再描画する。
+            if (composition_ && (pComposition == nullptr || composition_.get() == pComposition)) {
+                composition_.reset();
+            }
+            return S_OK;
+        }
         if (pComposition != nullptr && composition_ && pComposition != composition_.get()) {
             return S_OK;
         }
@@ -818,6 +835,7 @@ STDMETHODIMP CTextService::OnCompositionTerminated(TfEditCookie, ITfComposition*
         }
         candidateWindow_.hide();
         mirror_.clearComposition();
+        hasLastTestedKey_ = false;
         writeKeyboardOpenClose(mirror_.effectiveImeOpen());
         updateLangBar();
 
@@ -882,6 +900,7 @@ STDMETHODIMP CTextService::GetDisplayAttributeInfo(REFGUID guid, ITfDisplayAttri
 
 STDMETHODIMP CTextService::OnSetFocus(BOOL fForeground) {
     try {
+        hasLastTestedKey_ = false;
         if (!fForeground) {
             candidateWindow_.hide();
         } else {
@@ -896,41 +915,54 @@ STDMETHODIMP CTextService::OnSetFocus(BOOL fForeground) {
 RawKeyInput CTextService::buildRawKeyInput(WPARAM wParam, LPARAM lParam) const noexcept {
     const HKL hkl = ::GetKeyboardLayout(0);
     RawKeyInput raw;
-    raw.vk = resolveVirtualKeyFromLParam(wParam, lParam, hkl);
+    raw.vk       = resolveVirtualKeyFromLParam(wParam, lParam, hkl);
+    raw.scanCode = static_cast<std::uint8_t>((lParam >> 16) & 0xFFu);
 
     BYTE keyState[256] = {};
-    if (::GetKeyboardState(keyState)) {
-        raw.shiftDown = ((keyState[VK_SHIFT] & 0x80) != 0) || ((::GetKeyState(VK_SHIFT) & 0x8000) != 0);
-        raw.ctrlDown  = (keyState[VK_CONTROL] & 0x80) != 0;
-        raw.altDown   = (keyState[VK_MENU] & 0x80) != 0;
-        raw.winDown   = ((keyState[VK_LWIN] | keyState[VK_RWIN]) & 0x80) != 0;
-        // Issue #14: Tab 物理押下中か（遅延・保留せず同時押し数字キー判定のみに使用）
-        raw.tabDown   = ((::GetKeyState(VK_TAB) & 0x8000) != 0) || ((keyState[VK_TAB] & 0x80) != 0);
+    const bool hasKbState = (::GetKeyboardState(keyState) != FALSE);
 
-        // ToUnicodeEx のフラグ 0x04 (Win10 1607+): キーボード内部状態（デッドキー等）を書き換えない
-        const UINT scanCode = static_cast<UINT>((lParam >> 16) & 0xFFu);
-        wchar_t wbuf[4]     = {};
-        const int rc        = ::ToUnicodeEx(raw.vk, scanCode, keyState, wbuf, 4, 0x04u, hkl);
-        if (rc == 1) {
-            raw.unicodeChar = static_cast<std::uint32_t>(wbuf[0]);
-        } else if (rc <= 0 && !raw.ctrlDown && !raw.altDown && !raw.winDown &&
-                   raw.vk >= 'A' && raw.vk <= 'Z') {
-            const bool capsOn = (keyState[VK_CAPITAL] & 0x01) != 0;
-            const bool upper  = (raw.shiftDown != capsOn);
-            raw.unicodeChar   = static_cast<std::uint32_t>(upper ? raw.vk : (raw.vk + ('a' - 'A')));
-        } else if (rc <= 0 && !raw.shiftDown && !raw.ctrlDown && !raw.altDown && !raw.winDown &&
-                   raw.vk >= '0' && raw.vk <= '9') {
-            raw.unicodeChar = static_cast<std::uint32_t>(raw.vk);
-        }
+    auto isKeyDown = [&](int vk) noexcept -> bool {
+        if (hasKbState && (keyState[vk] & 0x80) != 0) return true;
+        if ((::GetKeyState(vk) & 0x8000) != 0) return true;
+        return false;
+    };
 
-        // Issue #8: GetKeyState(VK_SHIFT) < 0 かつ英字キーの場合、keyState が古い環境でも確実に大文字を伝達
-        if (raw.shiftDown && !raw.ctrlDown && !raw.altDown && !raw.winDown &&
-            raw.vk >= 'A' && raw.vk <= 'Z') {
-            const bool capsOn = (keyState[VK_CAPITAL] & 0x01) != 0;
-            if (!capsOn) {
-                raw.unicodeChar = static_cast<std::uint32_t>(raw.vk);
-            }
-        }
+    // Issue #8: WinUI / XAML / Chromium 等の TSF スレッドで GetKeyboardState / GetKeyState の
+    // Shift 状態が遅延・欠落する場合があるため、左右 Shift および物理キー状態 (GetAsyncKeyState) も併せて参照する。
+    const bool asyncShift =
+        ((::GetAsyncKeyState(VK_SHIFT) | ::GetAsyncKeyState(VK_LSHIFT) | ::GetAsyncKeyState(VK_RSHIFT)) & 0x8000) != 0;
+    raw.shiftDown = isKeyDown(VK_SHIFT) || isKeyDown(VK_LSHIFT) || isKeyDown(VK_RSHIFT) || asyncShift;
+    raw.ctrlDown  = isKeyDown(VK_CONTROL) || isKeyDown(VK_LCONTROL) || isKeyDown(VK_RCONTROL);
+    raw.altDown   = isKeyDown(VK_MENU) || isKeyDown(VK_LMENU) || isKeyDown(VK_RMENU);
+    raw.winDown   = isKeyDown(VK_LWIN) || isKeyDown(VK_RWIN);
+    // Issue #14: Tab 物理押下中か（遅延・保留せず同時押し数字キー判定のみに使用）
+    raw.tabDown   = isKeyDown(VK_TAB);
+
+    // ToUnicodeEx へ渡す keyState にも最新の Shift 状態を反映する
+    if (raw.shiftDown) {
+        keyState[VK_SHIFT] |= 0x80;
+    }
+
+    // ToUnicodeEx のフラグ 0x04 (Win10 1607+): キーボード内部状態（デッドキー等）を書き換えない
+    const UINT scanCode = static_cast<UINT>(raw.scanCode);
+    wchar_t wbuf[4]     = {};
+    const int rc        = ::ToUnicodeEx(raw.vk, scanCode, keyState, wbuf, 4, 0x04u, hkl);
+    if (rc == 1) {
+        raw.unicodeChar = static_cast<std::uint32_t>(wbuf[0]);
+    } else if (rc <= 0 && !raw.ctrlDown && !raw.altDown && !raw.winDown &&
+               raw.vk >= 'A' && raw.vk <= 'Z') {
+        const bool capsOn = hasKbState && ((keyState[VK_CAPITAL] & 0x01) != 0);
+        const bool upper  = (raw.shiftDown != capsOn);
+        raw.unicodeChar   = static_cast<std::uint32_t>(upper ? raw.vk : (raw.vk + ('a' - 'A')));
+    } else if (rc <= 0 && !raw.shiftDown && !raw.ctrlDown && !raw.altDown && !raw.winDown &&
+               raw.vk >= '0' && raw.vk <= '9') {
+        raw.unicodeChar = static_cast<std::uint32_t>(raw.vk);
+    }
+
+    // Issue #8: Shift 押下中の英字キー (A..Z) は常に大文字として確実に伝達する
+    if (raw.shiftDown && !raw.ctrlDown && !raw.altDown && !raw.winDown &&
+        raw.vk >= 'A' && raw.vk <= 'Z') {
+        raw.unicodeChar = static_cast<std::uint32_t>(raw.vk);
     }
     return raw;
 }
@@ -1082,6 +1114,8 @@ STDMETHODIMP CTextService::OnTestKeyDown(ITfContext* pic, WPARAM wParam, LPARAM 
         }
 
         const RawKeyInput raw = buildRawKeyInput(wParam, lParam);
+        lastTestedRaw_        = raw;
+        hasLastTestedKey_     = true;
         ipc::KeyEvent     ipcKey;
         const KeyDecision decision = classifyKeyEvent(mirror_, raw, ipcKey);
 
@@ -1153,7 +1187,11 @@ STDMETHODIMP CTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
             syncStateFromCompartments(false);
         }
 
-        const RawKeyInput raw = buildRawKeyInput(wParam, lParam);
+        RawKeyInput raw = buildRawKeyInput(wParam, lParam);
+        if (hasLastTestedKey_) {
+            raw               = mergeTestedShiftIntoKeyDown(lastTestedRaw_, raw);
+            hasLastTestedKey_ = false;
+        }
         ipc::KeyEvent     ipcKey;
         const KeyDecision decision = classifyKeyEvent(mirror_, raw, ipcKey);
 

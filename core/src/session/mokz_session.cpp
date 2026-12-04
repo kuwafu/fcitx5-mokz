@@ -927,20 +927,27 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
             return snapshot(false);
         }
 
-        // 一時英語入力モード（Issue #8）: 確定・キャンセルまで英語入力を維持し、
-        // Space は半角スペース挿入、印字可能 ASCII（記号含む）はそのままリテラル挿入する。
+        // 一時英語入力モード（Issue #8 / #9: MS-IME 準拠）:
+        // Shift+大文字押下中の一時英数モードでは未確定文字列として英数字・記号を保持し、
+        // Enter 確定・Space 確定・Esc キャンセル・日英境界検出（UIwo -> UIを 等）で
+        // 即座に tempAsciiMode_ を解除して日本語入力（「あ」）へ自動復帰する。
+        if (tempAsciiMode_ && currentPreedit_.empty() && romajiConverter_.pending().empty()) {
+            tempAsciiMode_ = false;
+        }
         if (tempAsciiMode_) {
             if (isSpace && !hasCtrl && !hasAlt &&
                 (!currentPreedit_.empty() || !romajiConverter_.pending().empty())) {
-                insertConfirmedAtCursor(" ");
-                rawInput_ += ' ';
-                return snapshot(true);
+                flushPendingAtCursor();
+                std::string commitStr = currentPreedit_;
+                commitStr.push_back(' ');
+                resetInternal(); // 確定＋スペース出力と同時に tempAsciiMode_ = false で日本語へ自動復帰
+                return snapshot(true, std::move(commitStr));
             }
 
             if (isEnter && (!currentPreedit_.empty() || !romajiConverter_.pending().empty())) {
                 flushPendingAtCursor();
                 std::string commitStr = currentPreedit_;
-                resetInternal(); // 確定と同時に tempAsciiMode_ = false へ自動復帰
+                resetInternal(); // 確定と同時に tempAsciiMode_ = false で日本語へ自動復帰
                 return snapshot(true, std::move(commitStr));
             }
 
@@ -1531,10 +1538,10 @@ bool MokzSession::wouldConsume(const KeyEvent& ev) const noexcept {
         if (isBackSpace && !hasCtrl && !hasAlt) return hasText;
         if (isDelete) return hasText;
         if ((isLeft || isRight) && !hasCtrl && !hasAlt) return hasComposition();
-        if (tempAsciiMode_) {
-            if (isSpace && !hasCtrl && !hasAlt && hasText) return true;
-            if (isEnter && hasText) return true;
-            if (isEscape) return hasText;
+        if (tempAsciiMode_ && hasText) {
+            if (isSpace && !hasCtrl && !hasAlt) return true;
+            if (isEnter) return true;
+            if (isEscape) return true;
             if (isShiftUppercaseLetter) return true;
             if (!hasCtrl && !hasAlt && !hasTab && isPrintable) return true;
             return false;

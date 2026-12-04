@@ -8,6 +8,7 @@
 #include "mokz/server/server_dispatcher.hpp"
 #include "mokz/server/session_manager.hpp"
 #include "mokz/server/structured_logger.hpp"
+#include "mokz/tsf/key_translator.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -524,14 +525,15 @@ MOKZ_TEST(CompositionPreservingImeModeToggleInServer) {
         EXPECT_EQ(resp.snapshot.mode, ImeMode::ConvertStage2);
         EXPECT_EQ(joinPreedit(resp.snapshot), "アッシリア");
 
-        // Issue #8 回帰: 変換中に Shift+大文字を入力しても直前文を確定せず未確定保持＋tempAsciiMode=true となり、
-        // Enter 確定で tempAsciiMode=false へ自動復帰すること
+        // Issue #8 回帰: 変換中に Shift+大文字を入力しても直前文を確定せず未確定保持＋tempAsciiMode=true
+        // かつ公開 imeOpen=false（「A」）となり、Enter 確定で imeOpen=true（「あ」）へ自動復帰すること
         EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, reqId++,
                                   KeyEventRequest{sid, KeyEvent{KeyCode::PrintableAscii, kModShift, 'A'}}, resp));
         EXPECT_TRUE(resp.snapshot.consumed);
         EXPECT_TRUE(resp.snapshot.committedText.empty());
         EXPECT_TRUE(resp.snapshot.hasComposition);
         EXPECT_TRUE(resp.snapshot.tempAsciiMode);
+        EXPECT_FALSE(resp.snapshot.imeOpen);
         EXPECT_EQ(joinPreedit(resp.snapshot), "アッシリアA");
 
         for (char c : std::string("BC!")) {
@@ -540,6 +542,7 @@ MOKZ_TEST(CompositionPreservingImeModeToggleInServer) {
                                       KeyEventRequest{sid, KeyEvent{KeyCode::PrintableAscii, mod, static_cast<std::uint8_t>(c)}},
                                       resp));
             EXPECT_TRUE(resp.snapshot.tempAsciiMode);
+            EXPECT_FALSE(resp.snapshot.imeOpen);
         }
         EXPECT_EQ(joinPreedit(resp.snapshot), "アッシリアABC!");
 
@@ -548,6 +551,143 @@ MOKZ_TEST(CompositionPreservingImeModeToggleInServer) {
         EXPECT_EQ(resp.snapshot.committedText, "アッシリアABC!");
         EXPECT_FALSE(resp.snapshot.hasComposition);
         EXPECT_FALSE(resp.snapshot.tempAsciiMode);
+        EXPECT_TRUE(resp.snapshot.imeOpen);
+
+        disp.onConnectionClosed(1);
+    }
+    std::filesystem::remove_all(tmpDir, ec);
+}
+
+MOKZ_TEST(Issue8And9TsfTranslateToServerSessionUiWoFlow) {
+    const auto tmpDir = std::filesystem::temp_directory_path() / "mokz_test_server_tsf_uiwo";
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+
+    {
+        mokz::EngineRuntime runtime;
+        runtime.initHistoryOnly(tmpDir);
+
+        SessionManager   sessions(runtime);
+        ServerDispatcher disp(runtime, sessions, nullptr, false, 12345);
+        disp.onConnectionOpened(1);
+
+        std::uint64_t        reqId = 1;
+        SessionStateResponse resp;
+        EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::CreateSession, reqId++,
+                                  CreateSessionRequest{1001, ClientArch::X64, "notepad.exe"}, resp));
+        EXPECT_EQ(resp.status, Status::Ok);
+        const std::uint64_t sid = resp.sessionId;
+
+        mokz::tsf::LocalMirrorState mirror;
+        mirror.imeOpen = true;
+
+        auto sendTsfKey = [&](const mokz::tsf::RawKeyInput& testRaw,
+                              const mokz::tsf::RawKeyInput& downRaw,
+                              mokz::tsf::KeyDecision expectedDecision) {
+            KeyEvent testIpcKey;
+            const auto dTest = mokz::tsf::classifyKeyEvent(mirror, testRaw, testIpcKey);
+            EXPECT_EQ(dTest, expectedDecision);
+            if (dTest == mokz::tsf::KeyDecision::QueryServerTestKey) {
+                EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::TestKeyEvent, reqId++,
+                                          KeyEventRequest{sid, testIpcKey}, resp));
+                EXPECT_EQ(resp.status, Status::Ok);
+                EXPECT_TRUE(resp.snapshot.consumed);
+            }
+
+            const mokz::tsf::RawKeyInput merged = mokz::tsf::mergeTestedShiftIntoKeyDown(testRaw, downRaw);
+            KeyEvent downIpcKey;
+            const auto dDown = mokz::tsf::classifyKeyEvent(mirror, merged, downIpcKey);
+            EXPECT_EQ(dDown, expectedDecision);
+            EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, reqId++,
+                                      KeyEventRequest{sid, downIpcKey}, resp));
+            EXPECT_EQ(resp.status, Status::Ok);
+            EXPECT_TRUE(resp.snapshot.consumed);
+            mirror.updateFromSnapshot(resp.snapshot);
+        };
+
+        // 1. 文頭で Shift+U（OnKeyDown 時に Shift が離されたレースも同時検証）
+        sendTsfKey(mokz::tsf::RawKeyInput{'U', true, false, false, false, 'U', false, 0x16},
+                   mokz::tsf::RawKeyInput{'U', false, false, false, false, 'u', false, 0x16},
+                   mokz::tsf::KeyDecision::EatLocallyThenKey);
+        EXPECT_TRUE(resp.snapshot.hasComposition);
+        EXPECT_TRUE(resp.snapshot.tempAsciiMode);
+        EXPECT_FALSE(resp.snapshot.imeOpen);     // 公開 IME 状態が英数（「A」）へ遷移
+        EXPECT_FALSE(mirror.effectiveImeOpen()); // タスクバー表示も英数「A」
+        EXPECT_EQ(joinPreedit(resp.snapshot), "U");
+
+        // 2. 続けて Shift+I（ToUnicodeEx が 0 を返した場合でも 'I' として伝達）
+        sendTsfKey(mokz::tsf::RawKeyInput{'I', true, false, false, false, 0, false, 0x17},
+                   mokz::tsf::RawKeyInput{'I', true, false, false, false, 0, false, 0x17},
+                   mokz::tsf::KeyDecision::QueryServerTestKey);
+        EXPECT_TRUE(resp.snapshot.tempAsciiMode);
+        EXPECT_FALSE(resp.snapshot.imeOpen);
+        EXPECT_EQ(joinPreedit(resp.snapshot), "UI");
+
+        // 3. 後続の助詞 "wo" で日本語入力へ自動復帰 ("UIを", imeOpen=true / 「あ」)
+        sendTsfKey(mokz::tsf::RawKeyInput{'W', false, false, false, false, 'w', false, 0x11},
+                   mokz::tsf::RawKeyInput{'W', false, false, false, false, 'w', false, 0x11},
+                   mokz::tsf::KeyDecision::QueryServerTestKey);
+        EXPECT_TRUE(resp.snapshot.tempAsciiMode);
+        EXPECT_FALSE(resp.snapshot.imeOpen);
+        EXPECT_EQ(joinPreedit(resp.snapshot), "UIw");
+
+        sendTsfKey(mokz::tsf::RawKeyInput{'O', false, false, false, false, 'o', false, 0x18},
+                   mokz::tsf::RawKeyInput{'O', false, false, false, false, 'o', false, 0x18},
+                   mokz::tsf::KeyDecision::QueryServerTestKey);
+        EXPECT_FALSE(resp.snapshot.tempAsciiMode);
+        EXPECT_TRUE(resp.snapshot.imeOpen);     // 公開 IME 状態が日本語（「あ」）へ自動復帰
+        EXPECT_TRUE(mirror.effectiveImeOpen()); // タスクバー表示も日本語「あ」へ自動復帰
+        EXPECT_EQ(joinPreedit(resp.snapshot), "UIを");
+
+        // 4. 後続のローマ字入力 ("tsukuru") がそのまま日本語入力されること
+        for (char c : std::string("tsukuru")) {
+            const std::uint16_t vk = static_cast<std::uint16_t>(c - 'a' + 'A');
+            const mokz::tsf::RawKeyInput raw{vk, false, false, false, false, static_cast<std::uint32_t>(c), false, 0};
+            sendTsfKey(raw, raw, mokz::tsf::KeyDecision::QueryServerTestKey);
+            EXPECT_FALSE(resp.snapshot.tempAsciiMode);
+            EXPECT_TRUE(resp.snapshot.imeOpen);
+        }
+        EXPECT_EQ(joinPreedit(resp.snapshot), "UIをつくる");
+
+        // Enter 確定
+        sendTsfKey(mokz::tsf::RawKeyInput{mokz::tsf::kVkReturn, false, false, false, false, 0, false, 0},
+                   mokz::tsf::RawKeyInput{mokz::tsf::kVkReturn, false, false, false, false, 0, false, 0},
+                   mokz::tsf::KeyDecision::QueryServerTestKey);
+        EXPECT_EQ(resp.snapshot.committedText, "UIをつくる");
+        EXPECT_TRUE(resp.snapshot.imeOpen);
+
+        // 5. Space 押下で一時英数を確定＋日本語（「あ」）へ自動復帰し、次打鍵が日本語になること
+        sendTsfKey(mokz::tsf::RawKeyInput{'U', true, false, false, false, 'U', false, 0x16},
+                   mokz::tsf::RawKeyInput{'U', true, false, false, false, 'U', false, 0x16},
+                   mokz::tsf::KeyDecision::EatLocallyThenKey);
+        EXPECT_FALSE(resp.snapshot.imeOpen);
+        EXPECT_FALSE(mirror.effectiveImeOpen());
+
+        sendTsfKey(mokz::tsf::RawKeyInput{'I', true, false, false, false, 'I', false, 0x17},
+                   mokz::tsf::RawKeyInput{'I', true, false, false, false, 'I', false, 0x17},
+                   mokz::tsf::KeyDecision::QueryServerTestKey);
+        EXPECT_FALSE(resp.snapshot.imeOpen);
+
+        sendTsfKey(mokz::tsf::RawKeyInput{mokz::tsf::kVkSpace, false, false, false, false, ' ', false, 0},
+                   mokz::tsf::RawKeyInput{mokz::tsf::kVkSpace, false, false, false, false, ' ', false, 0},
+                   mokz::tsf::KeyDecision::QueryServerTestKey);
+        EXPECT_EQ(resp.snapshot.committedText, "UI ");
+        EXPECT_FALSE(resp.snapshot.hasComposition);
+        EXPECT_FALSE(resp.snapshot.tempAsciiMode);
+        EXPECT_TRUE(resp.snapshot.imeOpen);
+        EXPECT_TRUE(mirror.effectiveImeOpen());
+
+        // 6. 半角/全角による手動 OFF (SetImeClose) は Enter / Space で勝手に「あ」へ戻らないこと
+        EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::CommitAction, reqId++,
+                                  CommitActionRequest{sid, CommitActionKind::SetImeClose}, resp));
+        EXPECT_FALSE(resp.snapshot.imeOpen);
+        mirror.imeOpen = false;
+        EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, reqId++,
+                                  KeyEventRequest{sid, KeyEvent{KeyCode::Enter, kModNone, 0}}, resp));
+        EXPECT_FALSE(resp.snapshot.imeOpen);
+        EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, reqId++,
+                                  KeyEventRequest{sid, KeyEvent{KeyCode::Space, kModNone, 0}}, resp));
+        EXPECT_FALSE(resp.snapshot.imeOpen);
 
         disp.onConnectionClosed(1);
     }

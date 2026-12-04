@@ -867,17 +867,13 @@ MOKZ_TEST(ShiftUppercaseTempAsciiAndMixedPreeditConversion) {
     EXPECT_EQ(joinPreedit(out), std::string("GitHub"));
     EXPECT_TRUE(out.tempAsciiMode);
 
-    // Space / 記号 / Left・Right 移動でも確定まで英語入力モードを維持する
-    out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
-    EXPECT_TRUE(out.consumed);
-    EXPECT_TRUE(out.tempAsciiMode);
-    EXPECT_EQ(joinPreedit(out), std::string("GitHub "));
-    for (char c : std::string("v1.2-rc!")) {
+    // 記号 / Left・Right 移動は確定まで一時英数モードを維持する
+    for (char c : std::string("-v1.2!")) {
         out = session.handleKeyEvent(asciiKey(c));
         EXPECT_TRUE(out.consumed);
         EXPECT_TRUE(out.tempAsciiMode);
     }
-    EXPECT_EQ(joinPreedit(out), std::string("GitHub v1.2-rc!"));
+    EXPECT_EQ(joinPreedit(out), std::string("GitHub-v1.2!"));
 
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::Left));
     EXPECT_TRUE(out.consumed);
@@ -889,7 +885,26 @@ MOKZ_TEST(ShiftUppercaseTempAsciiAndMixedPreeditConversion) {
     // Enter で確定した瞬間に tempAsciiMode が自動解除され日本語入力へ復帰すること
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::Enter));
     EXPECT_TRUE(out.consumed);
-    EXPECT_EQ(out.committedText, std::string("GitHub v1.2-rc!"));
+    EXPECT_EQ(out.committedText, std::string("GitHub-v1.2!"));
+    EXPECT_FALSE(out.hasComposition);
+    EXPECT_FALSE(out.tempAsciiMode);
+
+    // Space 押下時: 未確定の英字文字列＋スペースを確定し、即座に tempAsciiMode 解除して日本語へ復帰すること
+    out = session.handleKeyEvent(asciiKey('U', mokz::KeyMod_Shift));
+    EXPECT_TRUE(out.tempAsciiMode);
+    out = session.handleKeyEvent(asciiKey('I', mokz::KeyMod_Shift));
+    EXPECT_TRUE(out.tempAsciiMode);
+    out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
+    EXPECT_TRUE(out.consumed);
+    EXPECT_EQ(out.committedText, std::string("UI "));
+    EXPECT_FALSE(out.hasComposition);
+    EXPECT_FALSE(out.tempAsciiMode);
+
+    // Escape 押下時: 未確定を破棄して tempAsciiMode を解除し日本語へ復帰すること
+    out = session.handleKeyEvent(asciiKey('O', mokz::KeyMod_Shift));
+    EXPECT_TRUE(out.tempAsciiMode);
+    out = session.handleKeyEvent(specialKey(mokz::KeyCode::Escape));
+    EXPECT_TRUE(out.consumed);
     EXPECT_FALSE(out.hasComposition);
     EXPECT_FALSE(out.tempAsciiMode);
 
@@ -914,15 +929,15 @@ MOKZ_TEST(ShiftUppercaseTempAsciiAndMixedPreeditConversion) {
     EXPECT_FALSE(out.candidates.visible);
     EXPECT_EQ(joinPreedit(out), std::string("今日はA"));
 
-    for (char c : std::string("pple, Inc.")) {
+    for (char c : std::string("pple-v2.0!")) {
         out = session.handleKeyEvent(asciiKey(c));
         EXPECT_TRUE(out.consumed);
         EXPECT_TRUE(out.tempAsciiMode);
     }
-    EXPECT_EQ(joinPreedit(out), std::string("今日はApple, Inc."));
+    EXPECT_EQ(joinPreedit(out), std::string("今日はApple-v2.0!"));
 
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::Enter));
-    EXPECT_EQ(out.committedText, std::string("今日はApple, Inc."));
+    EXPECT_EQ(out.committedText, std::string("今日はApple-v2.0!"));
     EXPECT_FALSE(out.hasComposition);
     EXPECT_FALSE(out.tempAsciiMode);
 
@@ -1689,6 +1704,51 @@ MOKZ_TEST(Issue9ShiftUppercaseAutoEnglishJapaneseBoundary) {
         EXPECT_EQ(segs[0].startChar, 0);
         EXPECT_EQ(segs[0].endChar, 6);
         EXPECT_EQ(segs[1].startChar, 6);
+    }
+
+    // (d) Issue #8/#9 回帰: 文頭および未確定文字ありの両方から、kModShift あり／なし／小文字+kModShift の
+    //     いずれでも "UI" が一時英語入力として保持され、後続の助詞 "wo" で日本語入力へ自動復帰すること
+    {
+        auto verifyUiWo = [&](bool withModShift, bool lowercaseAscii, std::string_view prefixRomaji,
+                              std::string_view expectedPrefixKana) {
+            session.reset();
+            if (!prefixRomaji.empty()) {
+                (void)typeStr(prefixRomaji);
+            }
+            const uint8_t mod = withModShift ? mokz::KeyMod_Shift : mokz::KeyMod_None;
+            const char chU    = lowercaseAscii ? 'u' : 'U';
+            const char chI    = lowercaseAscii ? 'i' : 'I';
+
+            auto out = session.handleKeyEvent(asciiKey(chU, mod));
+            EXPECT_TRUE(out.consumed);
+            EXPECT_TRUE(out.hasComposition);
+            EXPECT_TRUE(out.committedText.empty());
+            EXPECT_TRUE(out.tempAsciiMode);
+            EXPECT_EQ(joinPreedit(out), std::string(expectedPrefixKana) + "U");
+
+            out = session.handleKeyEvent(asciiKey(chI, mod));
+            EXPECT_TRUE(out.consumed);
+            EXPECT_TRUE(out.tempAsciiMode);
+            EXPECT_EQ(joinPreedit(out), std::string(expectedPrefixKana) + "UI");
+
+            out = session.handleKeyEvent(asciiKey('w'));
+            EXPECT_TRUE(out.consumed);
+            EXPECT_TRUE(out.tempAsciiMode);
+            EXPECT_EQ(joinPreedit(out), std::string(expectedPrefixKana) + "UIw");
+
+            out = session.handleKeyEvent(asciiKey('o'));
+            EXPECT_TRUE(out.consumed);
+            EXPECT_FALSE(out.tempAsciiMode);
+            EXPECT_EQ(joinPreedit(out), std::string(expectedPrefixKana) + "UIを");
+        };
+
+        // 文頭（空状態）から: kModShift あり / なし / 小文字+kModShift
+        verifyUiWo(/*withModShift=*/true, /*lowercaseAscii=*/false, "", "");
+        verifyUiWo(/*withModShift=*/false, /*lowercaseAscii=*/false, "", "");
+        verifyUiWo(/*withModShift=*/true, /*lowercaseAscii=*/true, "", "");
+        // 未確定かな ("きょうは") がある状態から
+        verifyUiWo(/*withModShift=*/true, /*lowercaseAscii=*/false, "kyouha", "きょうは");
+        verifyUiWo(/*withModShift=*/false, /*lowercaseAscii=*/false, "kyouha", "きょうは");
     }
 
     std::filesystem::remove_all(synthDir, ec);

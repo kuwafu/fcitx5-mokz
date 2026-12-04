@@ -167,6 +167,8 @@ private:
     std::unique_ptr<ipc::PipeClient> pipeClient_;
     std::uint64_t                    sessionId_ = 0;
     LocalMirrorState                 mirror_;
+    bool                             hasLastTestedKey_ = false;
+    RawKeyInput                      lastTestedRaw_{};
     CandidateWindow                  candidateWindow_;
 };
 

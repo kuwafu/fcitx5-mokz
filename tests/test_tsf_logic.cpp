@@ -329,12 +329,13 @@ MOKZ_TEST(CandidatePagination200Items) {
 }
 
 MOKZ_TEST(Issue4And6CompositionPreservingOpenCloseAndTempAsciiMirror) {
-    // 1. Issue #6: コンポジション進行中（hasComposition == true）は英数モード（imeOpen == false）でも
-    //    TSF ホストによる強制 OnCompositionTerminated を完全に防ぐため OPENCLOSE=1 かつ
-    //    INPUTMODE_CONVERSION=JAPANESE を維持すること（タスクバー表示は LangBar 側で即時「A」へ切替）
+    // 1. MS-IME 準拠: コンポジション進行中の一時英数モード（Shift+大文字）および英数モードでも、
+    //    Windows 11 タスクバー表示（「A」⇔「あ」）と連動するよう OPENCLOSE=0 / ALPHANUMERIC へ即時同期すること
     const auto compOff = computeCompartmentSyncValues(/*imeOpen=*/false, /*hasComposition=*/true);
-    EXPECT_TRUE(compOff.openCloseValue);
-    EXPECT_EQ(compOff.conversionModeValue, kConvModeJapanese);
+    EXPECT_FALSE(compOff.openCloseValue);
+    EXPECT_EQ(compOff.conversionModeValue, kConvModeAlphanumeric);
+    EXPECT_FALSE(computeEffectiveImeOpen(true, compOff.openCloseValue,
+                                         true, compOff.conversionModeValue, true));
 
     // コンポジション中にかなモード（imeOpen == true）へ戻す場合: OPENCLOSE=1, CONVERSION=JAPANESE
     const auto compOn = computeCompartmentSyncValues(/*imeOpen=*/true, /*hasComposition=*/true);
@@ -343,7 +344,7 @@ MOKZ_TEST(Issue4And6CompositionPreservingOpenCloseAndTempAsciiMirror) {
     EXPECT_TRUE(computeEffectiveImeOpen(true, compOn.openCloseValue,
                                         true, compOn.conversionModeValue, false));
 
-    // コンポジション終了後（hasComposition == false）に英数モードなら初めて OPENCLOSE=0 / ALPHANUMERIC へ同期
+    // コンポジション終了後（hasComposition == false）に英数モードなら OPENCLOSE=0 / ALPHANUMERIC
     const auto idleOff = computeCompartmentSyncValues(/*imeOpen=*/false, /*hasComposition=*/false);
     EXPECT_FALSE(idleOff.openCloseValue);
     EXPECT_EQ(idleOff.conversionModeValue, kConvModeAlphanumeric);
@@ -376,8 +377,10 @@ MOKZ_TEST(Issue4And6CompositionPreservingOpenCloseAndTempAsciiMirror) {
     EXPECT_FALSE(shouldEatKeyUp(kVkOem3));
     EXPECT_FALSE(shouldEatKeyUp(kVkMenu));
 
-    // 3. Issue #8: 一時英語入力モード (tempAsciiMode == true) 中は effectiveImeOpen() が false (「A」) となり、
-    //    確定後に自動で true (「あ」) へ復帰すること。また一時英語中に半角/全角を押すと SetImeOpen で「あ」へ戻ること。
+    // 3. Issue #8/#9: 一時英語入力モード (tempAsciiMode == true, snap.imeOpen == false) 中は
+    //    effectiveImeOpen() == false（タスクバー「A」・OPENCLOSE=0）となり、
+    //    Enter / Space / 日英境界復帰で自動で true（タスクバー「あ」・OPENCLOSE=1）へ戻ること。
+    //    手動 OFF (imeOpen == false) は Enter / Space 確定スナップショットで勝手に「あ」へ戻らないこと。
     LocalMirrorState tempEn;
     tempEn.imeOpen        = true;
     tempEn.hasComposition = true;
@@ -387,8 +390,10 @@ MOKZ_TEST(Issue4And6CompositionPreservingOpenCloseAndTempAsciiMirror) {
     SessionSnapshot shiftSnap;
     shiftSnap.hasComposition = true;
     shiftSnap.tempAsciiMode  = true;
+    shiftSnap.imeOpen        = false;
     tempEn.updateFromSnapshot(shiftSnap);
     EXPECT_FALSE(tempEn.effectiveImeOpen());
+    EXPECT_FALSE(computeCompartmentSyncValues(tempEn.effectiveImeOpen(), tempEn.hasComposition).openCloseValue);
 
     // 一時英語中に半角/全角トグル -> tempAsciiMode 解除＋SetImeOpen で日本語へ戻る
     EXPECT_EQ(applyCompositionPreservingToggle(tempEn), CommitActionKind::SetImeOpen);
@@ -396,32 +401,66 @@ MOKZ_TEST(Issue4And6CompositionPreservingOpenCloseAndTempAsciiMirror) {
     EXPECT_FALSE(tempEn.tempAsciiMode);
     EXPECT_TRUE(tempEn.effectiveImeOpen());
 
-    // 再度一時英語 -> 確定スナップショットで自動復帰
+    // 再度一時英語 -> Enter / Space 確定スナップショットで自動復帰
     tempEn.updateFromSnapshot(shiftSnap);
     EXPECT_FALSE(tempEn.effectiveImeOpen());
     SessionSnapshot commitSnap;
     commitSnap.hasComposition = false;
     commitSnap.tempAsciiMode  = false;
-    commitSnap.committedText  = "Apple";
+    commitSnap.imeOpen        = true;
+    commitSnap.committedText  = "UI ";
     tempEn.updateFromSnapshot(commitSnap);
     EXPECT_TRUE(tempEn.effectiveImeOpen());
+    EXPECT_TRUE(computeCompartmentSyncValues(tempEn.effectiveImeOpen(), tempEn.hasComposition).openCloseValue);
+
+    // 手動 OFF (半角/全角で imeOpen == false) は確定スナップショットでも勝手に「あ」へ戻らないこと
+    LocalMirrorState manualOff;
+    manualOff.imeOpen        = false;
+    manualOff.hasComposition = false;
+    manualOff.tempAsciiMode  = false;
+    manualOff.updateFromSnapshot(commitSnap);
+    EXPECT_FALSE(manualOff.imeOpen);
+    EXPECT_FALSE(manualOff.effectiveImeOpen());
 }
 
 MOKZ_TEST(Issue8ShiftUppercaseFallback) {
     KeyEvent outKey;
 
-    // ToUnicodeEx が 0 を返した Shift+A でも PassThrough にならず大文字で伝達されること
+    // 1. ToUnicodeEx が 0 または小文字を返した Shift+A..Z でも大文字 ('A'..'Z') + kModShift で伝達されること
     {
         LocalMirrorState idle{true, false, ImeMode::Inputting, false};
-        RawKeyInput raw{'A', true, false, false, false, 0};
-        EXPECT_EQ(classifyKeyEvent(idle, raw, outKey), KeyDecision::EatLocallyThenKey);
-        EXPECT_EQ(outKey, (KeyEvent{KeyCode::PrintableAscii, kModShift, 'A'}));
+        RawKeyInput rawZero{'U', true, false, false, false, 0, false, 0x16};
+        EXPECT_EQ(classifyKeyEvent(idle, rawZero, outKey), KeyDecision::EatLocallyThenKey);
+        EXPECT_EQ(outKey, (KeyEvent{KeyCode::PrintableAscii, kModShift, 'U'}));
+
+        RawKeyInput rawLower{'I', true, false, false, false, 'i', false, 0x17};
+        EXPECT_EQ(classifyKeyEvent(idle, rawLower, outKey), KeyDecision::EatLocallyThenKey);
+        EXPECT_EQ(outKey, (KeyEvent{KeyCode::PrintableAscii, kModShift, 'I'}));
     }
     {
         LocalMirrorState conv{true, true, ImeMode::ConvertStage2, true};
-        RawKeyInput raw{'Z', true, false, false, false, 0};
+        RawKeyInput raw{'Z', true, false, false, false, 0, false, 0x2C};
         EXPECT_EQ(classifyKeyEvent(conv, raw, outKey), KeyDecision::QueryServerTestKey);
         EXPECT_EQ(outKey, (KeyEvent{KeyCode::PrintableAscii, kModShift, 'Z'}));
+    }
+
+    // 2. OnTestKeyDown -> OnKeyDown 間で Shift が離されて小文字化しても、
+    //    同一キー (vk & scanCode 一致) の Shift+大文字を維持し、次キーへは引き継がないこと
+    {
+        const RawKeyInput testedU{'U', true, false, false, false, 'U', false, 0x16};
+        const RawKeyInput droppedU{'U', false, false, false, false, 'u', false, 0x16};
+        const RawKeyInput merged = mergeTestedShiftIntoKeyDown(testedU, droppedU);
+        EXPECT_TRUE(merged.shiftDown);
+        EXPECT_EQ(merged.unicodeChar, static_cast<std::uint32_t>('U'));
+
+        LocalMirrorState idle{true, false, ImeMode::Inputting, false};
+        EXPECT_EQ(classifyKeyEvent(idle, merged, outKey), KeyDecision::EatLocallyThenKey);
+        EXPECT_EQ(outKey, (KeyEvent{KeyCode::PrintableAscii, kModShift, 'U'}));
+
+        const RawKeyInput nextW{'W', false, false, false, false, 'w', false, 0x11};
+        const RawKeyInput notMerged = mergeTestedShiftIntoKeyDown(testedU, nextW);
+        EXPECT_FALSE(notMerged.shiftDown);
+        EXPECT_EQ(notMerged.unicodeChar, static_cast<std::uint32_t>('w'));
     }
 }
 

@@ -158,7 +158,13 @@ struct RawKeyInput {
     bool          winDown     = false;
     std::uint32_t unicodeChar = 0;     // ToUnicodeEx で解決された文字（非印字時は 0）
     bool          tabDown     = false; // Issue #14: GetKeyState(VK_TAB) < 0（Tab 物理押下中）
+    std::uint8_t  scanCode    = 0;     // lParam bits 16..23 のハードウェアスキャンコード
 };
+
+// Issue #8: OnTestKeyDown -> OnKeyDown 間で Shift が離された場合でも、
+// 同一キー (vk & scanCode 一致) の Shift+英字大文字判定を失わないように補完する純粋ヘルパー。
+RawKeyInput mergeTestedShiftIntoKeyDown(const RawKeyInput& tested,
+                                        const RawKeyInput& keyDown) noexcept;
 
 enum class KeyDecision : std::uint8_t {
     PassThrough = 0,     // pfEaten = FALSE（IPC なし即通過）

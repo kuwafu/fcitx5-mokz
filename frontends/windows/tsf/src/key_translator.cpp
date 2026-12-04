@@ -64,6 +64,21 @@ bool isImeToggleKey(const RawKeyInput& raw) noexcept {
     return false;
 }
 
+RawKeyInput mergeTestedShiftIntoKeyDown(const RawKeyInput& tested,
+                                        const RawKeyInput& keyDown) noexcept {
+    RawKeyInput out = keyDown;
+    if (tested.vk == keyDown.vk &&
+        tested.scanCode == keyDown.scanCode &&
+        tested.shiftDown &&
+        !tested.ctrlDown && !tested.altDown && !tested.winDown &&
+        !keyDown.ctrlDown && !keyDown.altDown && !keyDown.winDown &&
+        keyDown.vk >= 'A' && keyDown.vk <= 'Z') {
+        out.shiftDown   = true;
+        out.unicodeChar = static_cast<std::uint32_t>(keyDown.vk);
+    }
+    return out;
+}
+
 bool translateRawKeyToIpc(const LocalMirrorState& mirror,
                           const RawKeyInput& raw,
                           ipc::KeyEvent& outKey) noexcept {
@@ -157,8 +172,9 @@ bool translateRawKeyToIpc(const LocalMirrorState& mirror,
         return true;
     }
 
-    // Issue #8: Shift + 英字キー (A..Z) で ToUnicodeEx が 0 になった場合でも大文字として確実に伝達する
-    if (raw.shiftDown && raw.vk >= 'A' && raw.vk <= 'Z' && raw.unicodeChar == 0u) {
+    // Issue #8: Shift + 英字キー (A..Z) は unicodeChar が 0 または小文字であっても
+    // 確実に大文字 ('A'..'Z') + kModShift として IPC へ伝達する
+    if (raw.shiftDown && raw.vk >= 'A' && raw.vk <= 'Z') {
         outKey = ipc::KeyEvent{
             ipc::KeyCode::PrintableAscii,
             mods,
@@ -178,6 +194,16 @@ bool translateRawKeyToIpc(const LocalMirrorState& mirror,
             ipc::KeyCode::PrintableAscii,
             mods,
             ch,
+        };
+        return true;
+    }
+
+    // 非 Shift 英字キーで ToUnicodeEx が 0 を返した場合の小文字フォールバック
+    if (!raw.shiftDown && raw.vk >= 'A' && raw.vk <= 'Z') {
+        outKey = ipc::KeyEvent{
+            ipc::KeyCode::PrintableAscii,
+            mods,
+            static_cast<std::uint8_t>(raw.vk + ('a' - 'A')),
         };
         return true;
     }
@@ -249,18 +275,14 @@ bool computeEffectiveImeOpen(bool hasOpen,
 }
 
 CompartmentSyncValues computeCompartmentSyncValues(bool imeOpen, bool hasComposition) noexcept {
+    (void)hasComposition;
     CompartmentSyncValues out;
-    // Issue #6: コンポジション進行中は OPENCLOSE=0 だけでなく INPUTMODE_CONVERSION=ALPHANUMERIC(0)
-    // を書いても TextInputFramework / RichEdit / Chromium / CUAS がコンポジションを強制終了し得る。
-    // コンポジション中は双方を日本語 ON 状態に維持し、タスクバーアイコンのみ LangBar で即時切替、
-    // コンポジション終了後に初めて実際のモードへコンパートメント同期する。
-    if (hasComposition) {
-        out.openCloseValue      = true;
-        out.conversionModeValue = kConvModeJapanese;
-    } else {
-        out.openCloseValue      = imeOpen;
-        out.conversionModeValue = imeOpen ? kConvModeJapanese : kConvModeAlphanumeric;
-    }
+    // Issue #8 / #9 (MS-IME 準拠):
+    // コンポジション進行中の一時英数モード（Shift+大文字）および半角/全角切替でも、
+    // Windows 11 タスクバー表示（「あ」⇔「A」）へ即時反映されるよう
+    // GUID_COMPARTMENT_KEYBOARD_OPENCLOSE / INPUTMODE_CONVERSION を実効モードへ同期する。
+    out.openCloseValue      = imeOpen;
+    out.conversionModeValue = imeOpen ? kConvModeJapanese : kConvModeAlphanumeric;
     return out;
 }
 

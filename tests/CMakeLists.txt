@@ -36,6 +36,6 @@ endif()
 if(MOKZ_BUILD_CORE AND MOKZ_BUILD_IPC)
     # サーバーセッション管理・ディスパッチャ・並列変換・構造化ログの統合テスト（Linux / Win x64）
     add_executable(test_server_session test_server_session.cpp)
-    target_link_libraries(test_server_session PRIVATE mokz_server_core)
+    target_link_libraries(test_server_session PRIVATE mokz_server_core mokz_tsf_logic)
     mokz_configure_test_target(test_server_session)
 endif()

@@ -70,7 +70,9 @@ ipc::SessionSnapshot toIpcSnapshot(const mokz::SessionOutput& out, bool imeOpen)
     snap.preeditCursorByte  = out.preeditCursorByte > 0 ? static_cast<std::uint32_t>(out.preeditCursorByte) : 0u;
     snap.activeSegmentIndex = out.activeSegmentIndex > 0 ? static_cast<std::uint32_t>(out.activeSegmentIndex) : 0u;
     snap.tempAsciiMode      = out.tempAsciiMode;
-    snap.imeOpen            = imeOpen;
+    // Issue #8 / #9: 一時英数モード中 (tempAsciiMode == true) は公開 IME 状態 (imeOpen) も英数 (false) とする。
+    // SessionEntry::imeOpen（半角/全角による手動 ON/OFF）とは分離されているため、手動 OFF と混同しない。
+    snap.imeOpen            = imeOpen && !out.tempAsciiMode;
 
     snap.preedit.reserve(out.preeditSegments.size());
     for (const auto& seg : out.preeditSegments) {
