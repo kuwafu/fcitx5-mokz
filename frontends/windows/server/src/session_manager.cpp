@@ -528,14 +528,14 @@ ipc::Status SessionManager::commitAction(std::uint64_t connectionId,
             if (!e.imeOpen) {
                 e.imeOpen = true;
                 if (!e.pausedPreedit.empty()) {
-                    const int total = static_cast<int>(mokz::KanaUtils::countUtf8Chars(e.pausedPreedit));
-                    const int pos   = std::clamp(e.pausedCharPos, 0, total);
-                    const std::size_t splitByte = mokz::KanaUtils::charIndexToByteOffset(e.pausedPreedit, pos);
-                    e.pausedLeft  = e.pausedPreedit.substr(0, splitByte);
-                    e.pausedRight = e.pausedPreedit.substr(splitByte);
+                    e.session->restoreInputtingText(std::move(e.pausedPreedit), e.pausedCharPos);
                     e.pausedPreedit.clear();
                     e.pausedCharPos = 0;
                 }
+                e.pausedLeft.clear();
+                e.pausedRight.clear();
+            } else if (e.session->tempAsciiMode()) {
+                e.session->exitTempAsciiMode();
             }
             outSnapshot = e.session->snapshot(false);
             mergePausedPartsIntoOutput(e.pausedLeft, e.pausedRight, outSnapshot);

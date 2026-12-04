@@ -1,6 +1,7 @@
 #include "test_framework.hpp"
 
 #include "mokz/engine_runtime.hpp"
+#include "mokz/nlp/single_kanji_dict.hpp"
 #include "mokz/platform/storage_paths.hpp"
 #include "mokz/session/mokz_session.hpp"
 #include <dict_format.hpp>
@@ -681,14 +682,16 @@ MOKZ_TEST(CaretSegmentSeparationSpaceAndTabAndRightEndEdit) {
     EXPECT_EQ(out.preeditSegments[0].style, mokz::PreeditStyle::Highlight);
     EXPECT_EQ(out.preeditCursorByte, static_cast<int>(joinPreedit(out).size()));
 
-    // Shift + 大文字でも現在変換中のテキストを強制確定し、大文字から新規 INPUTTING (tempAsciiMode) を開始すること
+    // Issue #8: Shift + 大文字入力時は現在変換中のテキストを確定せず未確定のまま保持し、
+    // 一時英語入力モード (tempAsciiMode) へ切り替えること
     out = session.handleKeyEvent(asciiKey('A', mokz::KeyMod_Shift));
     EXPECT_TRUE(out.consumed);
-    EXPECT_EQ(out.committedText, std::string("ってどこだっけ？"));
+    EXPECT_TRUE(out.committedText.empty());
     EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
     EXPECT_TRUE(out.hasComposition);
     EXPECT_TRUE(out.tempAsciiMode);
-    EXPECT_EQ(joinPreedit(out), std::string("A"));
+    EXPECT_FALSE(out.candidates.visible);
+    EXPECT_EQ(joinPreedit(out), std::string("ってどこだっけ？A"));
     (void)session.reset();
 
     //    (b) Issue #4 回帰: 変換状態（CONVERT_STAGE2 / CONVERT_STAGE1）での BackSpace ->
@@ -834,53 +837,197 @@ MOKZ_TEST(ShiftUppercaseTempAsciiAndMixedPreeditConversion) {
     EXPECT_TRUE(runtime.init(synthDir, synthDir / "user"));
     mokz::MokzSession session(runtime);
 
-    // Shift+G, i, t, Shift+H, u, b -> キャメルケース連結で "GitHub" (ローマ字化されない)
+    // 1. Issue #8: Shift+G, i, t, Shift+H, u, b -> 一時英語入力モード ("GitHub")、候補非表示
     auto out = session.handleKeyEvent(asciiKey('G', mokz::KeyMod_Shift));
     EXPECT_TRUE(out.consumed);
     EXPECT_TRUE(out.tempAsciiMode);
+    EXPECT_FALSE(out.candidates.visible);
     for (char c : std::string("it")) {
         out = session.handleKeyEvent(asciiKey(c));
+        EXPECT_TRUE(out.tempAsciiMode);
     }
     out = session.handleKeyEvent(asciiKey('H', mokz::KeyMod_Shift));
     EXPECT_TRUE(out.tempAsciiMode);
     for (char c : std::string("ub")) {
         out = session.handleKeyEvent(asciiKey(c));
+        EXPECT_TRUE(out.tempAsciiMode);
     }
     EXPECT_EQ(joinPreedit(out), std::string("GitHub"));
     EXPECT_TRUE(out.tempAsciiMode);
 
-    // 明示的区切り (Right 移動) で一時英数モード終了し、続けて日本語を入力
+    // Space / 記号 / Left・Right 移動でも確定まで英語入力モードを維持する
+    out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
+    EXPECT_TRUE(out.consumed);
+    EXPECT_TRUE(out.tempAsciiMode);
+    EXPECT_EQ(joinPreedit(out), std::string("GitHub "));
+    for (char c : std::string("v1.2-rc!")) {
+        out = session.handleKeyEvent(asciiKey(c));
+        EXPECT_TRUE(out.consumed);
+        EXPECT_TRUE(out.tempAsciiMode);
+    }
+    EXPECT_EQ(joinPreedit(out), std::string("GitHub v1.2-rc!"));
+
+    out = session.handleKeyEvent(specialKey(mokz::KeyCode::Left));
+    EXPECT_TRUE(out.consumed);
+    EXPECT_TRUE(out.tempAsciiMode);
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::Right));
+    EXPECT_TRUE(out.consumed);
+    EXPECT_TRUE(out.tempAsciiMode);
+
+    // Enter で確定した瞬間に tempAsciiMode が自動解除され日本語入力へ復帰すること
+    out = session.handleKeyEvent(specialKey(mokz::KeyCode::Enter));
+    EXPECT_TRUE(out.consumed);
+    EXPECT_EQ(out.committedText, std::string("GitHub v1.2-rc!"));
+    EXPECT_FALSE(out.hasComposition);
     EXPECT_FALSE(out.tempAsciiMode);
-    for (char c : std::string("nokyouha")) {
+
+    // 確定直後の小文字入力は即座に日本語ローマ字変換されること
+    for (char c : std::string("kyouha")) {
         out = session.handleKeyEvent(asciiKey(c));
     }
-    EXPECT_EQ(joinPreedit(out), std::string("GitHubのきょうは"));
+    EXPECT_FALSE(out.tempAsciiMode);
+    EXPECT_EQ(joinPreedit(out), std::string("きょうは"));
 
-    // 変換すると ASCII 区間 "GitHub" はそのまま保持され、後続のひらがな区間のみ変換される
+    // 2. 変換中 (CONVERT_STAGE2) から Shift+大文字を入力しても直前の日本語文を確定せず未確定保持すること
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
     EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
-    EXPECT_TRUE(out.preeditSegments.size() >= 2);
-    EXPECT_EQ(out.preeditSegments[0].text, std::string("GitHub"));
-    EXPECT_EQ(joinPreedit(out), std::string("GitHubの今日は"));
-    (void)session.reset();
+    EXPECT_EQ(joinPreedit(out), std::string("今日は"));
 
-    // 記号での区切り (',' -> '、') と BackSpace での一時英数維持確認
-    out = session.handleKeyEvent(asciiKey('W', mokz::KeyMod_Shift));
-    out = session.handleKeyEvent(asciiKey('i'));
+    out = session.handleKeyEvent(asciiKey('A', mokz::KeyMod_Shift));
+    EXPECT_TRUE(out.consumed);
+    EXPECT_TRUE(out.committedText.empty());
+    EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
+    EXPECT_TRUE(out.hasComposition);
+    EXPECT_TRUE(out.tempAsciiMode);
+    EXPECT_FALSE(out.candidates.visible);
+    EXPECT_EQ(joinPreedit(out), std::string("今日はA"));
+
+    for (char c : std::string("pple, Inc.")) {
+        out = session.handleKeyEvent(asciiKey(c));
+        EXPECT_TRUE(out.consumed);
+        EXPECT_TRUE(out.tempAsciiMode);
+    }
+    EXPECT_EQ(joinPreedit(out), std::string("今日はApple, Inc."));
+
+    out = session.handleKeyEvent(specialKey(mokz::KeyCode::Enter));
+    EXPECT_EQ(out.committedText, std::string("今日はApple, Inc."));
+    EXPECT_FALSE(out.hasComposition);
+    EXPECT_FALSE(out.tempAsciiMode);
+
+    // 3. 予測選択中 (CONVERT_STAGE1) からの Shift+大文字も確定せず未確定保持＋英語モード維持
+    for (char c : std::string("asshiria")) {
+        EXPECT_TRUE(session.handleKeyEvent(asciiKey(c)).consumed);
+    }
+    out = session.handleKeyEvent(specialKey(mokz::KeyCode::Tab));
+    EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE1);
+    EXPECT_EQ(joinPreedit(out), std::string("アッシリア"));
+
+    out = session.handleKeyEvent(asciiKey('E', mokz::KeyMod_Shift));
+    EXPECT_TRUE(out.consumed);
+    EXPECT_TRUE(out.committedText.empty());
+    EXPECT_EQ(out.mode, mokz::ImeMode::INPUTTING);
+    EXPECT_TRUE(out.hasComposition);
+    EXPECT_TRUE(out.tempAsciiMode);
+    EXPECT_EQ(joinPreedit(out), std::string("アッシリアE"));
+
+    // BackSpace で一部削除しても空にならない限り tempAsciiMode を維持
+    out = session.handleKeyEvent(asciiKey('m'));
     out = session.handleKeyEvent(asciiKey('x'));
     out = session.handleKeyEvent(specialKey(mokz::KeyCode::BackSpace));
     EXPECT_TRUE(out.tempAsciiMode);
-    for (char c : std::string("ndows11")) {
+    EXPECT_EQ(joinPreedit(out), std::string("アッシリアEm"));
+
+    // exitTempAsciiMode()（半角/全角による明示解除）で未確定を保ったまま日本語へ戻れること
+    session.exitTempAsciiMode();
+    EXPECT_FALSE(session.tempAsciiMode());
+    for (char c : std::string("no")) {
         out = session.handleKeyEvent(asciiKey(c));
     }
-    EXPECT_EQ(joinPreedit(out), std::string("Windows11"));
-    out = session.handleKeyEvent(asciiKey(','));
-    EXPECT_FALSE(out.tempAsciiMode);
-    EXPECT_EQ(joinPreedit(out), std::string("Windows11、"));
+    EXPECT_EQ(joinPreedit(out), std::string("アッシリアEmの"));
     (void)session.reset();
 
     std::filesystem::remove_all(synthDir, ec);
+}
+
+MOKZ_TEST(Issue5SessionConsecutiveConsonantBackspaceAndIssue7SingleKanji) {
+    const auto tmpDir = std::filesystem::temp_directory_path() / "mokz_test_issue5_7";
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+
+    mokz::EngineRuntime runtime;
+    runtime.initHistoryOnly(tmpDir);
+    mokz::MokzSession session(runtime);
+
+    // Issue #5: セッション経由での連続子音 -> BS -> 母音追加で先頭がアルファベット残りしないこと
+    // (a) k -> s -> BS -> a => "か"
+    EXPECT_TRUE(session.handleKeyEvent(asciiKey('k')).consumed);
+    EXPECT_TRUE(session.handleKeyEvent(asciiKey('s')).consumed);
+    EXPECT_EQ(joinPreedit(session.snapshot(false)), std::string("ks"));
+    EXPECT_TRUE(session.handleKeyEvent(specialKey(mokz::KeyCode::BackSpace)).consumed);
+    EXPECT_EQ(joinPreedit(session.snapshot(false)), std::string("k"));
+    auto out = session.handleKeyEvent(asciiKey('a'));
+    EXPECT_EQ(joinPreedit(out), std::string("か"));
+    (void)session.reset();
+
+    // (b) y -> i ("yい") -> BS ("y") -> a => "や" (再吸収パス)
+    EXPECT_TRUE(session.handleKeyEvent(asciiKey('y')).consumed);
+    EXPECT_TRUE(session.handleKeyEvent(asciiKey('i')).consumed);
+    EXPECT_EQ(joinPreedit(session.snapshot(false)), std::string("yい"));
+    EXPECT_TRUE(session.handleKeyEvent(specialKey(mokz::KeyCode::BackSpace)).consumed);
+    out = session.handleKeyEvent(asciiKey('a'));
+    EXPECT_EQ(joinPreedit(out), std::string("や"));
+    (void)session.reset();
+
+    // (c) 母音連続 a -> i -> BS -> k -> a => "あか"
+    EXPECT_TRUE(session.handleKeyEvent(asciiKey('a')).consumed);
+    EXPECT_TRUE(session.handleKeyEvent(asciiKey('i')).consumed);
+    EXPECT_TRUE(session.handleKeyEvent(specialKey(mokz::KeyCode::BackSpace)).consumed);
+    EXPECT_TRUE(session.handleKeyEvent(asciiKey('k')).consumed);
+    out = session.handleKeyEvent(asciiKey('a'));
+    EXPECT_EQ(joinPreedit(out), std::string("あか"));
+    (void)session.reset();
+
+    // Issue #7: 単漢字変換辞書および変換候補生成（辞書なしモードでも確実に動作すること）
+    EXPECT_TRUE(mokz::SingleKanjiDict::readingCount() > 3000);
+    const auto aKanji = mokz::SingleKanjiDict::lookup("あ", 10);
+    EXPECT_FALSE(aKanji.empty());
+    EXPECT_TRUE(std::find(aKanji.begin(), aKanji.end(), "亜") != aKanji.end());
+    EXPECT_TRUE(std::find(aKanji.begin(), aKanji.end(), "阿") != aKanji.end());
+
+    // 送り仮名除外の訓読み語幹 ("ちい" -> "小", "うつく" -> "美") が単漢字候補に出ること
+    for (char c : std::string("chii")) {
+        EXPECT_TRUE(session.handleKeyEvent(asciiKey(c)).consumed);
+    }
+    out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
+    EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+    EXPECT_TRUE(std::find(out.candidates.items.begin(), out.candidates.items.end(), "小") !=
+                out.candidates.items.end());
+    EXPECT_TRUE(hasNoDuplicates(out.candidates.items));
+    (void)session.reset();
+
+    for (char c : std::string("utsuku")) {
+        EXPECT_TRUE(session.handleKeyEvent(asciiKey(c)).consumed);
+    }
+    out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
+    EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+    EXPECT_TRUE(std::find(out.candidates.items.begin(), out.candidates.items.end(), "美") !=
+                out.candidates.items.end());
+    EXPECT_TRUE(hasNoDuplicates(out.candidates.items));
+    (void)session.reset();
+
+    // 単漢字変換: "あ" で "亜"・"阿" 等の単漢字候補が複数返ること
+    EXPECT_TRUE(session.handleKeyEvent(asciiKey('a')).consumed);
+    out = session.handleKeyEvent(specialKey(mokz::KeyCode::Space));
+    EXPECT_EQ(out.mode, mokz::ImeMode::CONVERT_STAGE2);
+    EXPECT_TRUE(out.candidates.items.size() >= 20);
+    EXPECT_TRUE(std::find(out.candidates.items.begin(), out.candidates.items.end(), "亜") !=
+                out.candidates.items.end());
+    EXPECT_TRUE(std::find(out.candidates.items.begin(), out.candidates.items.end(), "阿") !=
+                out.candidates.items.end());
+    EXPECT_TRUE(hasNoDuplicates(out.candidates.items));
+    (void)session.reset();
+
+    std::filesystem::remove_all(tmpDir, ec);
 }
 
 MOKZ_TEST(WouldConsumeMatchesHandleKeyEventAndExternalWorkspace) {

@@ -1,7 +1,7 @@
 # Mokz Windows (TSF) 移植 設計仕様・引き継ぎドキュメント
 
 > **現在の進捗ステータス**: **Phase 0 / Phase 1 / Phase 2 完了・Multi-Distro CI（Windows MSVC x64/x86 含む）全パス**  
-> 検証済みコミット: `66c4223`（ブランチ `feat/windows-tsf-port` / CI Run [`46779352584`](https://github.com/kuwafu/fcitx5-mokz/actions/runs/46779352584)）
+> 検証済みコミット: `66c4223`（ブランチ `feat/windows-tsf-port` / CI Run [`46779352584`](https://github.com/kuwafu/mokz/actions/runs/46779352584)）
 
 本ドキュメントは、`fcitx5-mokz` を Linux (Fcitx5) のビルド・動作互換性を維持したまま Windows (TSF) へ移植するための確定設計方針、Phase 0〜2 完了内容・CI 検証結果、Windows 実機セットアップ＆検証手順、および Phase 3 ロードマップをまとめた引き継ぎ資料です。
 
@@ -189,7 +189,7 @@ tests/
    - 全パイプ I/O を `FILE_FLAG_OVERLAPPED` + `WaitForSingleObject`（既定: 接続 100 ms / RPC 150 ms）で制御し、タイムアウト時は `CancelIoEx` + `GetOverlappedResult(..., TRUE)` で未完了 I/O を確実に回収してから切断。
    - 連続失敗（既定 3 回）で `CircuitOpen` に遷移し、指数バックオフ（500 ms〜15,000 ms）の間は IPC をスキップして直接入力へパススルー（`handleServerFailure` で進行中 Composition を安全終了）。Medium IL 非 AppContainer プロセスからのみ `HKLM\SOFTWARE\Mokz\ServerPath` の検証済みパスでサーバー自動起動を試行。
 
-### 3.3 Multi-Distro CI 全パス検証結果（Run [`46779352584`](https://github.com/kuwafu/fcitx5-mokz/actions/runs/46779352584) / コミット `66c4223`）
+### 3.3 Multi-Distro CI 全パス検証結果（Run [`46779352584`](https://github.com/kuwafu/mokz/actions/runs/46779352584) / コミット `66c4223`）
 
 | CI ジョブ | 対象コンポーネント / 検証内容 | 結果 |
 |---|---|---|
@@ -206,8 +206,8 @@ Visual Studio 2022（C++ デスクトップ開発ワークロード + CMake）�
 ### 4.1 CMake プリセットによるビルド（x64 全体 ＋ x86 TSF DLL）
 
 ```powershell
-git clone https://github.com/kuwafu/fcitx5-mokz.git
-cd fcitx5-mokz
+git clone https://github.com/kuwafu/mokz.git
+cd mokz
 git checkout feat/windows-tsf-port
 
 # 1. Windows x64 Release (Core + IPC + Server + CLI + TSF x64 + 全 7 CTest)

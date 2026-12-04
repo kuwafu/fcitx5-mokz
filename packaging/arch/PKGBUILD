@@ -4,12 +4,12 @@ pkgver=1.1.0
 pkgrel=1
 pkgdesc="Japanese IME addon for Fcitx5 with fast Viterbi search, MARISA-trie dictionary, and neural reranker (prebuilt x86_64 binary)"
 arch=('x86_64')
-url="https://github.com/kuwafu/fcitx5-mokz"
+url="https://github.com/kuwafu/mokz"
 license=('MIT' 'BSD-2-Clause' 'BSD-3-Clause' 'Apache-2.0' 'GPL-2.0-or-later' 'LGPL-2.1-or-later')
 depends=('fcitx5' 'gcc-libs' 'glibc')
 provides=('fcitx5-mokz')
 conflicts=('fcitx5-mokz')
-source=("https://github.com/kuwafu/fcitx5-mokz/releases/download/v${pkgver}/fcitx5-mokz-v${pkgver}-x86_64.tar.gz")
+source=("https://github.com/kuwafu/mokz/releases/download/v${pkgver}/fcitx5-mokz-v${pkgver}-x86_64.tar.gz")
 sha256sums=('SKIP')
 options=('!strip' '!debug')
 

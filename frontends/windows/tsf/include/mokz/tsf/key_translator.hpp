@@ -69,9 +69,10 @@ inline constexpr std::uint32_t kConvModeAlphanumeric = 0x0000u; // TF_CONVERSION
 inline constexpr std::uint32_t kConvModeNative       = 0x0001u; // TF_CONVERSIONMODE_NATIVE
 inline constexpr std::uint32_t kConvModeFullShape    = 0x0008u; // TF_CONVERSIONMODE_FULLSHAPE
 inline constexpr std::uint32_t kConvModeRoman        = 0x0010u; // TF_CONVERSIONMODE_ROMAN
-inline constexpr std::uint32_t kConvModeJapanese     = kConvModeNative | kConvModeFullShape | kConvModeRoman;
-inline constexpr std::uint32_t kTfModNone            = 0x0000u;
-inline constexpr std::uint32_t kTfModAlt             = 0x0001u; // TF_MOD_ALT
+inline constexpr std::uint32_t kConvModeJapanese       = kConvModeNative | kConvModeFullShape | kConvModeRoman;
+inline constexpr std::uint32_t kTfModNone              = 0x0000u;
+inline constexpr std::uint32_t kTfModAlt               = 0x0001u; // TF_MOD_ALT
+inline constexpr std::uint32_t kTfModIgnoreAllModifier = 0x0400u; // TF_MOD_IGNORE_ALL_MODIFIER
 
 // DLL 側にキャッシュする最小ミラー状態（OnTestKeyDown の IPC 省略用）
 struct LocalMirrorState {
@@ -82,6 +83,11 @@ struct LocalMirrorState {
     bool          tempAsciiMode      = false;
     std::uint32_t charPos            = 0;
     std::uint32_t activeSegmentIndex = 0;
+
+    // タスクバー表示・モード判定用の実効日本語入力状態（一時英語入力中は false =「A」）
+    bool effectiveImeOpen() const noexcept {
+        return imeOpen && !tempAsciiMode;
+    }
 
     void updateFromSnapshot(const ipc::SessionSnapshot& snap) noexcept {
         hasComposition     = snap.hasComposition;
@@ -167,9 +173,11 @@ bool computeEffectiveImeOpen(bool hasOpen,
                              bool fallbackOpen) noexcept;
 
 // コンパートメントへ書き込む安全な (OPENCLOSE, INPUTMODE_CONVERSION) 値のペア。
-// コンポジション進行中（hasComposition == true）はホストアプリ／TSF による
-// コンポジション強制終了とキー遮断を防ぐため OPENCLOSE を 1 に維持し、
-// INPUTMODE_CONVERSION のみで「あ」⇔「A」を切り替える。
+// コンポジション進行中（hasComposition == true）は Windows 10/11 (TextInputFramework /
+// RichEdit / Chromium / CUAS) によるコンポジション強制終了とキー遮断を完全に防ぐため、
+// OPENCLOSE=1 および INPUTMODE_CONVERSION=JAPANESE を維持し、タスクバーの「あ」⇔「A」表示は
+// CLangBarItemButton (GUID_LBI_INPUTMODE) 側で即時更新する。
+// コンポジション終了後に初めて実際の (OPENCLOSE, INPUTMODE_CONVERSION) へ同期する。
 struct CompartmentSyncValues {
     bool          openCloseValue      = true;
     std::uint32_t conversionModeValue = kConvModeJapanese;

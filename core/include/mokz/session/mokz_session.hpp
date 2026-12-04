@@ -37,6 +37,8 @@ public:
     SessionOutput commitOnDeactivate();
     SessionOutput reset();
     void flushPending();
+    void restoreInputtingText(std::string preedit, int charPos);
+    void exitTempAsciiMode();
 
     // handleKeyEvent(ev) を呼んだ場合に consumed == true となるかを、状態を一切変更せずに判定する。
     // TSF の ITfKeyEventSink::OnTestKeyDown（TEST_KEY_EVENT）用。handleKeyEvent の分岐と厳密に一致させること。
@@ -56,7 +58,7 @@ private:
     std::vector<ViterbiSegment> segmentCurrentPreedit();
     void flushPendingAtCursor();
     void insertConfirmedAtCursor(std::string_view s);
-    void updateTempAsciiAfterErase();
+    void reabsorbTrailingRomajiPrefix();
     void updateInputtingSuggestions();
     void syncForcedBoundaries();
     void reconvertInStage2();
@@ -64,7 +66,7 @@ private:
     void buildSegmentCandidateList();
     void cancelConversionToInputting();
     void resetInternal();
-    void insertShiftUppercase(char c);
+    void enterTempAsciiWithUppercase(char c);
     void startViterbiConversion();
     std::string commitStage1Selection();
     std::string commitCurrentSelection();

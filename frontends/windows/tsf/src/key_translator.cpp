@@ -26,16 +26,22 @@ bool isPureModifierKey(std::uint16_t vk) noexcept {
 
 const std::array<PreservedKeySpec, kImeTogglePreservedKeyCount>& imeTogglePreservedKeys() noexcept {
     static constexpr std::array<PreservedKeySpec, kImeTogglePreservedKeyCount> kSpecs = {{
-        {kVkOemAuto, kTfModNone, PreservedKeyAction::ToggleImeOpenClose, L"Mokz Toggle IME (Hankaku/Zenkaku Auto)"},
-        {kVkOemEnlw, kTfModNone, PreservedKeyAction::ToggleImeOpenClose, L"Mokz Toggle IME (Hankaku/Zenkaku Enlw)"},
-        {kVkKanji,   kTfModNone, PreservedKeyAction::ToggleImeOpenClose, L"Mokz Toggle IME (Kanji)"},
-        {kVkOem3,    kTfModAlt,  PreservedKeyAction::ToggleImeOpenClose, L"Mokz Toggle IME (Alt+`)"},
-        {kVkKanji,   kTfModAlt,  PreservedKeyAction::ToggleImeOpenClose, L"Mokz Toggle IME (Alt+Kanji)"},
+        {kVkOemAuto, kTfModIgnoreAllModifier, PreservedKeyAction::ToggleImeOpenClose, L"Mokz Toggle IME (Hankaku/Zenkaku Auto)"},
+        {kVkOemEnlw, kTfModIgnoreAllModifier, PreservedKeyAction::ToggleImeOpenClose, L"Mokz Toggle IME (Hankaku/Zenkaku Enlw)"},
+        {kVkKanji,   kTfModIgnoreAllModifier, PreservedKeyAction::ToggleImeOpenClose, L"Mokz Toggle IME (Kanji)"},
+        {kVkOem3,    kTfModAlt,               PreservedKeyAction::ToggleImeOpenClose, L"Mokz Toggle IME (Alt+`)"},
+        {kVkKanji,   kTfModAlt,               PreservedKeyAction::ToggleImeOpenClose, L"Mokz Toggle IME (Alt+Kanji)"},
     }};
     return kSpecs;
 }
 
 ipc::CommitActionKind applyCompositionPreservingToggle(LocalMirrorState& mirror) noexcept {
+    if (mirror.imeOpen && mirror.tempAsciiMode) {
+        // 一時英語入力（Shift+大文字）中に半角/全角が押された場合は、
+        // コンポジションを保持したまま日本語入力（「あ」）へ戻す。
+        mirror.tempAsciiMode = false;
+        return ipc::CommitActionKind::SetImeOpen;
+    }
     mirror.imeOpen = !mirror.imeOpen;
     return mirror.imeOpen ? ipc::CommitActionKind::SetImeOpen
                           : ipc::CommitActionKind::SetImeClose;
@@ -45,13 +51,13 @@ bool isImeToggleKey(const RawKeyInput& raw) noexcept {
     if (raw.winDown || raw.ctrlDown) return false;
 
     // JIS 106/109 キーボードの半角/全角キー（VK_OEM_AUTO 0xF3 / VK_OEM_ENLW 0xF4 / VK_KANJI 0x19）
-    if (!raw.altDown &&
-        (raw.vk == kVkOemAuto || raw.vk == kVkOemEnlw || raw.vk == kVkKanji)) {
+    // Shift/Alt 併用時も含め確実にローカル消費して OS 側の強制コンポジション終了を防ぐ
+    if (raw.vk == kVkOemAuto || raw.vk == kVkOemEnlw || raw.vk == kVkKanji) {
         return true;
     }
 
-    // US Alt + ` (VK_OEM_3) および JIS Alt + 半角/全角 (VK_KANJI)
-    if (raw.altDown && (raw.vk == kVkOem3 || raw.vk == kVkKanji)) {
+    // US キーボードの Alt + ` (VK_OEM_3)
+    if (raw.altDown && raw.vk == kVkOem3) {
         return true;
     }
 
@@ -225,10 +231,17 @@ bool computeEffectiveImeOpen(bool hasOpen,
 
 CompartmentSyncValues computeCompartmentSyncValues(bool imeOpen, bool hasComposition) noexcept {
     CompartmentSyncValues out;
-    // コンポジション進行中は OPENCLOSE=0 を書くと Chromium/RichEdit/CUAS が
-    // コンポジションを強制終了するため、OPENCLOSE=1 を維持し INPUTMODE_CONVERSION のみ切り替える。
-    out.openCloseValue      = hasComposition ? true : imeOpen;
-    out.conversionModeValue = imeOpen ? kConvModeJapanese : kConvModeAlphanumeric;
+    // Issue #6: コンポジション進行中は OPENCLOSE=0 だけでなく INPUTMODE_CONVERSION=ALPHANUMERIC(0)
+    // を書いても TextInputFramework / RichEdit / Chromium / CUAS がコンポジションを強制終了し得る。
+    // コンポジション中は双方を日本語 ON 状態に維持し、タスクバーアイコンのみ LangBar で即時切替、
+    // コンポジション終了後に初めて実際のモードへコンパートメント同期する。
+    if (hasComposition) {
+        out.openCloseValue      = true;
+        out.conversionModeValue = kConvModeJapanese;
+    } else {
+        out.openCloseValue      = imeOpen;
+        out.conversionModeValue = imeOpen ? kConvModeJapanese : kConvModeAlphanumeric;
+    }
     return out;
 }
 

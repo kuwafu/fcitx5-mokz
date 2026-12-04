@@ -146,7 +146,8 @@ private:
     DWORD                  openCloseSinkCookie_      = TF_INVALID_COOKIE;
     DWORD                  conversionModeSinkCookie_ = TF_INVALID_COOKIE;
     bool                   keyEventSinkAdvised_      = false;
-    std::array<bool, kImeTogglePreservedKeyCount> preservedKeysRegistered_{};
+    std::array<bool, kImeTogglePreservedKeyCount>          preservedKeysRegistered_{};
+    std::array<std::uint32_t, kImeTogglePreservedKeyCount> preservedKeysModifiers_{};
     bool                   syncingCompartments_      = false;
     bool                   endingComposition_        = false;
     ComPtr<ITfCompartment> openCloseCompartment_;

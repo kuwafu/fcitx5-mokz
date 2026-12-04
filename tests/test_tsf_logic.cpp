@@ -33,7 +33,8 @@ MOKZ_TEST(ImeToggleKeysJisAndUs) {
 }
 
 MOKZ_TEST(PreservedKeySpecsAndCompositionPreservingToggle) {
-    // 1. PreserveKey 登録一覧に VK_OEM_AUTO (0xF3) / VK_OEM_ENLW (0xF4) / VK_KANJI (0x19) (Mod=0) が含まれること
+    // 1. PreserveKey 登録一覧に VK_OEM_AUTO (0xF3) / VK_OEM_ENLW (0xF4) / VK_KANJI (0x19)
+    //    (TF_MOD_IGNORE_ALL_MODIFIER) が含まれること
     const auto& specs = imeTogglePreservedKeys();
     auto hasSpec = [&](std::uint16_t vk, std::uint32_t mods) {
         for (const auto& s : specs) {
@@ -44,9 +45,9 @@ MOKZ_TEST(PreservedKeySpecsAndCompositionPreservingToggle) {
         }
         return false;
     };
-    EXPECT_TRUE(hasSpec(kVkOemAuto, kTfModNone));
-    EXPECT_TRUE(hasSpec(kVkOemEnlw, kTfModNone));
-    EXPECT_TRUE(hasSpec(kVkKanji, kTfModNone));
+    EXPECT_TRUE(hasSpec(kVkOemAuto, kTfModIgnoreAllModifier));
+    EXPECT_TRUE(hasSpec(kVkOemEnlw, kTfModIgnoreAllModifier));
+    EXPECT_TRUE(hasSpec(kVkKanji, kTfModIgnoreAllModifier));
     EXPECT_TRUE(hasSpec(kVkOem3, kTfModAlt));
     EXPECT_TRUE(hasSpec(kVkKanji, kTfModAlt));
 
@@ -327,25 +328,22 @@ MOKZ_TEST(CandidatePagination200Items) {
     EXPECT_EQ(p200.pageEnd, 200u);
 }
 
-MOKZ_TEST(Issue4CompositionPreservingOpenCloseAndKeyUp) {
-    // 1. コンポジション中（hasComposition == true）に英数モード（imeOpen == false）へ切り替えても、
-    //    TSF ホストによる強制 OnCompositionTerminated を防ぐため OPENCLOSE は必ず true (1) を維持し、
-    //    INPUTMODE_CONVERSION を ALPHANUMERIC (0) へ切り替えること
+MOKZ_TEST(Issue4And6CompositionPreservingOpenCloseAndTempAsciiMirror) {
+    // 1. Issue #6: コンポジション進行中（hasComposition == true）は英数モード（imeOpen == false）でも
+    //    TSF ホストによる強制 OnCompositionTerminated を完全に防ぐため OPENCLOSE=1 かつ
+    //    INPUTMODE_CONVERSION=JAPANESE を維持すること（タスクバー表示は LangBar 側で即時「A」へ切替）
     const auto compOff = computeCompartmentSyncValues(/*imeOpen=*/false, /*hasComposition=*/true);
     EXPECT_TRUE(compOff.openCloseValue);
-    EXPECT_EQ(compOff.conversionModeValue, kConvModeAlphanumeric);
-    // 書き込んだコンパートメント値の組み合わせから computeEffectiveImeOpen が false（英数「A」）と判定すること
-    EXPECT_FALSE(computeEffectiveImeOpen(true, compOff.openCloseValue,
-                                         true, compOff.conversionModeValue, true));
+    EXPECT_EQ(compOff.conversionModeValue, kConvModeJapanese);
 
-    // コンポジション中にかなモード（imeOpen == true）へ戻す場合: OPENCLOSE=1, CONVERSION=NATIVE|FULLSHAPE|ROMAN
+    // コンポジション中にかなモード（imeOpen == true）へ戻す場合: OPENCLOSE=1, CONVERSION=JAPANESE
     const auto compOn = computeCompartmentSyncValues(/*imeOpen=*/true, /*hasComposition=*/true);
     EXPECT_TRUE(compOn.openCloseValue);
     EXPECT_EQ(compOn.conversionModeValue, kConvModeJapanese);
     EXPECT_TRUE(computeEffectiveImeOpen(true, compOn.openCloseValue,
                                         true, compOn.conversionModeValue, false));
 
-    // コンポジション終了後（hasComposition == false）に英数モードなら初めて OPENCLOSE=0 へ同期する
+    // コンポジション終了後（hasComposition == false）に英数モードなら初めて OPENCLOSE=0 / ALPHANUMERIC へ同期
     const auto idleOff = computeCompartmentSyncValues(/*imeOpen=*/false, /*hasComposition=*/false);
     EXPECT_FALSE(idleOff.openCloseValue);
     EXPECT_EQ(idleOff.conversionModeValue, kConvModeAlphanumeric);
@@ -363,6 +361,13 @@ MOKZ_TEST(Issue4CompositionPreservingOpenCloseAndKeyUp) {
     EXPECT_TRUE(shouldEatKeyUp(kVkOemAuto));
     EXPECT_TRUE(shouldEatKeyUp(kVkOemEnlw));
     EXPECT_TRUE(shouldEatKeyUp(kVkKanji));
+    // Shift/Alt 併用の半角/全角もトグルキーとして消費されること
+    KeyEvent outKey;
+    LocalMirrorState composing{true, true, ImeMode::Inputting, false, false, 2};
+    EXPECT_EQ(classifyKeyEvent(composing, RawKeyInput{kVkOemAuto, true, false, false, false, 0}, outKey),
+              KeyDecision::ToggleImeOpenClose);
+    EXPECT_EQ(classifyKeyEvent(composing, RawKeyInput{kVkOemEnlw, false, false, true, false, 0}, outKey),
+              KeyDecision::ToggleImeOpenClose);
     // 通常キーや修飾キーの KeyUp は消費しない
     EXPECT_FALSE(shouldEatKeyUp('A'));
     EXPECT_FALSE(shouldEatKeyUp(kVkSpace));
@@ -370,6 +375,36 @@ MOKZ_TEST(Issue4CompositionPreservingOpenCloseAndKeyUp) {
     EXPECT_FALSE(shouldEatKeyUp(kVkBack));
     EXPECT_FALSE(shouldEatKeyUp(kVkOem3));
     EXPECT_FALSE(shouldEatKeyUp(kVkMenu));
+
+    // 3. Issue #8: 一時英語入力モード (tempAsciiMode == true) 中は effectiveImeOpen() が false (「A」) となり、
+    //    確定後に自動で true (「あ」) へ復帰すること。また一時英語中に半角/全角を押すと SetImeOpen で「あ」へ戻ること。
+    LocalMirrorState tempEn;
+    tempEn.imeOpen        = true;
+    tempEn.hasComposition = true;
+    tempEn.tempAsciiMode  = false;
+    EXPECT_TRUE(tempEn.effectiveImeOpen());
+
+    SessionSnapshot shiftSnap;
+    shiftSnap.hasComposition = true;
+    shiftSnap.tempAsciiMode  = true;
+    tempEn.updateFromSnapshot(shiftSnap);
+    EXPECT_FALSE(tempEn.effectiveImeOpen());
+
+    // 一時英語中に半角/全角トグル -> tempAsciiMode 解除＋SetImeOpen で日本語へ戻る
+    EXPECT_EQ(applyCompositionPreservingToggle(tempEn), CommitActionKind::SetImeOpen);
+    EXPECT_TRUE(tempEn.imeOpen);
+    EXPECT_FALSE(tempEn.tempAsciiMode);
+    EXPECT_TRUE(tempEn.effectiveImeOpen());
+
+    // 再度一時英語 -> 確定スナップショットで自動復帰
+    tempEn.updateFromSnapshot(shiftSnap);
+    EXPECT_FALSE(tempEn.effectiveImeOpen());
+    SessionSnapshot commitSnap;
+    commitSnap.hasComposition = false;
+    commitSnap.tempAsciiMode  = false;
+    commitSnap.committedText  = "Apple";
+    tempEn.updateFromSnapshot(commitSnap);
+    EXPECT_TRUE(tempEn.effectiveImeOpen());
 }
 
 MOKZ_TEST_MAIN()

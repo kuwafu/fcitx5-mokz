@@ -380,6 +380,7 @@ void CTextService::uninitKeyEventSink() noexcept {
 
 void CTextService::initPreservedKeys() noexcept {
     preservedKeysRegistered_.fill(false);
+    preservedKeysModifiers_.fill(kTfModNone);
     if (!threadMgr_ || clientId_ == TF_CLIENTID_NULL) return;
 
     ComPtr<ITfKeystrokeMgr> ksMgr;
@@ -396,6 +397,13 @@ void CTextService::initPreservedKeys() noexcept {
         const ULONG descLen = static_cast<ULONG>(::wcslen(desc));
         if (SUCCEEDED(ksMgr->PreserveKey(clientId_, kPreservedKeyGuids[i], &prekey, desc, descLen))) {
             preservedKeysRegistered_[i] = true;
+            preservedKeysModifiers_[i]  = prekey.uModifiers;
+        } else if (prekey.uModifiers == kTfModIgnoreAllModifier) {
+            prekey.uModifiers = kTfModNone;
+            if (SUCCEEDED(ksMgr->PreserveKey(clientId_, kPreservedKeyGuids[i], &prekey, desc, descLen))) {
+                preservedKeysRegistered_[i] = true;
+                preservedKeysModifiers_[i]  = prekey.uModifiers;
+            }
         }
     }
 }
@@ -403,6 +411,7 @@ void CTextService::initPreservedKeys() noexcept {
 void CTextService::uninitPreservedKeys() noexcept {
     if (!threadMgr_) {
         preservedKeysRegistered_.fill(false);
+        preservedKeysModifiers_.fill(kTfModNone);
         return;
     }
 
@@ -413,12 +422,14 @@ void CTextService::uninitPreservedKeys() noexcept {
             if (!preservedKeysRegistered_[i]) continue;
             TF_PRESERVEDKEY prekey{};
             prekey.uVKey      = specs[i].vk;
-            prekey.uModifiers = specs[i].modifiers;
+            prekey.uModifiers = preservedKeysModifiers_[i];
             (void)ksMgr->UnpreserveKey(kPreservedKeyGuids[i], &prekey);
             preservedKeysRegistered_[i] = false;
+            preservedKeysModifiers_[i]  = kTfModNone;
         }
     } else {
         preservedKeysRegistered_.fill(false);
+        preservedKeysModifiers_.fill(kTfModNone);
     }
 }
 
@@ -521,7 +532,7 @@ void CTextService::uninitLangBarItem() noexcept {
 
 void CTextService::updateLangBar() noexcept {
     if (langBarItem_) {
-        langBarItem_->setImeOpen(mirror_.imeOpen);
+        langBarItem_->setImeOpen(mirror_.effectiveImeOpen());
     }
 }
 
@@ -570,8 +581,11 @@ void CTextService::applyExternalImeOpenChange(bool open, bool fromOpenClose) {
     // 外部からの Open/Close 変更（言語バークリック等）でも EndComposition は絶対に呼ばず、
     // コンポジションを維持したままサーバー・コンパートメント・タスクバーアイコンを同期する。
     mirror_.imeOpen = open;
+    if (open && mirror_.tempAsciiMode) {
+        mirror_.tempAsciiMode = false;
+    }
     syncServerImeOpenState(open, nullptr);
-    writeKeyboardOpenClose(open);
+    writeKeyboardOpenClose(mirror_.effectiveImeOpen());
     updateLangBar();
 }
 
@@ -646,6 +660,10 @@ void CTextService::syncConversionModeCompartment(bool open) noexcept {
 
 void CTextService::syncStateFromCompartments(bool allowCommit) noexcept {
     if (syncingCompartments_ || !threadMgr_) return;
+    if (mirror_.hasComposition || composition_) {
+        // コンポジション中は強制終了防止のためコンパートメントを日本語 ON に保持しているため上書きしない
+        return;
+    }
 
     bool          hasOpen = false;
     bool          openVal = false;
@@ -790,6 +808,8 @@ STDMETHODIMP CTextService::OnCompositionTerminated(TfEditCookie, ITfComposition*
         }
         candidateWindow_.hide();
         mirror_.clearComposition();
+        writeKeyboardOpenClose(mirror_.effectiveImeOpen());
+        updateLangBar();
 
         // ホストアプリが外部から Composition を打ち切ったため、サーバー側状態も同期リセットする
         if (pipeClient_ && sessionId_ != 0) {
@@ -963,8 +983,11 @@ ipc::RpcResult<ipc::SessionStateResponse> CTextService::sendKeyWithRecovery(
 void CTextService::setImeOpen(bool nextOpen, ITfContext* pic) {
     // コンポジションを維持したまま（EndComposition を呼ばずに）日英モードを切り替える
     mirror_.imeOpen = nextOpen;
+    if (nextOpen && mirror_.tempAsciiMode) {
+        mirror_.tempAsciiMode = false;
+    }
     syncServerImeOpenState(nextOpen, pic);
-    writeKeyboardOpenClose(nextOpen);
+    writeKeyboardOpenClose(mirror_.effectiveImeOpen());
     updateLangBar();
 }
 
@@ -972,7 +995,7 @@ void CTextService::toggleImeOpenClose(ITfContext* pic) {
     const ipc::CommitActionKind action = applyCompositionPreservingToggle(mirror_);
     const bool nextOpen                = (action == ipc::CommitActionKind::SetImeOpen);
     syncServerImeOpenState(nextOpen, pic);
-    writeKeyboardOpenClose(nextOpen);
+    writeKeyboardOpenClose(mirror_.effectiveImeOpen());
     updateLangBar();
 }
 
@@ -987,6 +1010,7 @@ void CTextService::commitOnFocusLoss(ITfContext* prevContext) {
         const auto res = pipeClient_->commitAction(sessionId_, ipc::CommitActionKind::Commit);
         if (res.ok() && res.value.status == ipc::Status::Ok) {
             mirror_.updateFromSnapshot(res.value.snapshot);
+            updateLangBar();
             if (prevContext != nullptr) {
                 scheduleApplySnapshot(prevContext, res.value.snapshot);
             }
@@ -997,6 +1021,8 @@ void CTextService::commitOnFocusLoss(ITfContext* prevContext) {
     // サーバー不在・切断時は既存テキストを残して安全に Composition を閉じる
     sessionId_ = 0;
     mirror_.clearComposition();
+    writeKeyboardOpenClose(mirror_.effectiveImeOpen());
+    updateLangBar();
     if (prevContext != nullptr && composition_) {
         scheduleFailSafeEndComposition(prevContext);
     }
@@ -1006,6 +1032,8 @@ void CTextService::handleServerFailure(ITfContext* pic) noexcept {
     sessionId_ = 0;
     mirror_.clearComposition();
     candidateWindow_.hide();
+    writeKeyboardOpenClose(mirror_.effectiveImeOpen());
+    updateLangBar();
 
     if (composition_ && pic != nullptr) {
         scheduleFailSafeEndComposition(pic);
@@ -1111,7 +1139,13 @@ STDMETHODIMP CTextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
             return S_OK;
         }
 
+        const bool prevEffectiveOpen = mirror_.effectiveImeOpen();
         mirror_.updateFromSnapshot(res.value.snapshot);
+        const bool nextEffectiveOpen = mirror_.effectiveImeOpen();
+        if (nextEffectiveOpen != prevEffectiveOpen) {
+            writeKeyboardOpenClose(nextEffectiveOpen);
+            updateLangBar();
+        }
         *pfEaten = res.value.snapshot.consumed ? TRUE : FALSE;
 
         if (res.value.snapshot.consumed) {
@@ -1208,7 +1242,13 @@ void CTextService::onCandidateClicked(std::uint32_t globalIndex) {
             return;
         }
 
+        const bool prevEffectiveOpen = mirror_.effectiveImeOpen();
         mirror_.updateFromSnapshot(res.value.snapshot);
+        const bool nextEffectiveOpen = mirror_.effectiveImeOpen();
+        if (nextEffectiveOpen != prevEffectiveOpen) {
+            writeKeyboardOpenClose(nextEffectiveOpen);
+            updateLangBar();
+        }
         if (res.value.snapshot.consumed) {
             scheduleApplySnapshot(focusedContext_.get(), res.value.snapshot);
         }
@@ -1455,12 +1495,9 @@ HRESULT CTextService::applySnapshotInEditSession(ITfContext* pic,
     }
 
     if (!snap.hasComposition && !mirror_.hasComposition) {
-        if (!mirror_.imeOpen) {
-            // コンポジション終了後に初めて OPENCLOSE=0 へ同期し、未確定保持中の強制終了を防ぐ
-            writeKeyboardOpenClose(false);
-        } else {
-            syncStateFromCompartments(false);
-        }
+        // コンポジション終了後に初めて実際の (OPENCLOSE, INPUTMODE_CONVERSION) へ同期する
+        writeKeyboardOpenClose(mirror_.effectiveImeOpen());
+        updateLangBar();
     }
 
     // ステップ D: 候補ウィンドウの更新・非表示

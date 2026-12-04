@@ -500,6 +500,55 @@ MOKZ_TEST(CompositionPreservingImeModeToggleInServer) {
         EXPECT_FALSE(resp.snapshot.hasComposition);
         EXPECT_TRUE(resp.snapshot.preedit.empty());
 
+        // Issue #6 回帰: 半角/全角で OFF -> ON 往復したあとも未確定文字列が MokzSession へ復元され
+        // そのまま Space 変換・Enter 確定できること
+        for (char c : std::string("asshiria")) {
+            EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, reqId++,
+                                      KeyEventRequest{sid, KeyEvent{KeyCode::PrintableAscii, kModNone, static_cast<std::uint8_t>(c)}},
+                                      resp));
+        }
+        EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::CommitAction, reqId++,
+                                  CommitActionRequest{sid, CommitActionKind::SetImeClose}, resp));
+        EXPECT_FALSE(resp.snapshot.imeOpen);
+        EXPECT_TRUE(resp.snapshot.hasComposition);
+        EXPECT_EQ(joinPreedit(resp.snapshot), "あっしりあ");
+
+        EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::CommitAction, reqId++,
+                                  CommitActionRequest{sid, CommitActionKind::SetImeOpen}, resp));
+        EXPECT_TRUE(resp.snapshot.imeOpen);
+        EXPECT_TRUE(resp.snapshot.hasComposition);
+        EXPECT_EQ(joinPreedit(resp.snapshot), "あっしりあ");
+
+        EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, reqId++,
+                                  KeyEventRequest{sid, KeyEvent{KeyCode::Space, kModNone, 0}}, resp));
+        EXPECT_EQ(resp.snapshot.mode, ImeMode::ConvertStage2);
+        EXPECT_EQ(joinPreedit(resp.snapshot), "アッシリア");
+
+        // Issue #8 回帰: 変換中に Shift+大文字を入力しても直前文を確定せず未確定保持＋tempAsciiMode=true となり、
+        // Enter 確定で tempAsciiMode=false へ自動復帰すること
+        EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, reqId++,
+                                  KeyEventRequest{sid, KeyEvent{KeyCode::PrintableAscii, kModShift, 'A'}}, resp));
+        EXPECT_TRUE(resp.snapshot.consumed);
+        EXPECT_TRUE(resp.snapshot.committedText.empty());
+        EXPECT_TRUE(resp.snapshot.hasComposition);
+        EXPECT_TRUE(resp.snapshot.tempAsciiMode);
+        EXPECT_EQ(joinPreedit(resp.snapshot), "アッシリアA");
+
+        for (char c : std::string("BC!")) {
+            const std::uint8_t mod = (c >= 'A' && c <= 'Z') ? kModShift : kModNone;
+            EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, reqId++,
+                                      KeyEventRequest{sid, KeyEvent{KeyCode::PrintableAscii, mod, static_cast<std::uint8_t>(c)}},
+                                      resp));
+            EXPECT_TRUE(resp.snapshot.tempAsciiMode);
+        }
+        EXPECT_EQ(joinPreedit(resp.snapshot), "アッシリアABC!");
+
+        EXPECT_TRUE(dispatchTyped(disp, 1, MsgType::KeyEvent, reqId++,
+                                  KeyEventRequest{sid, KeyEvent{KeyCode::Enter, kModNone, 0}}, resp));
+        EXPECT_EQ(resp.snapshot.committedText, "アッシリアABC!");
+        EXPECT_FALSE(resp.snapshot.hasComposition);
+        EXPECT_FALSE(resp.snapshot.tempAsciiMode);
+
         disp.onConnectionClosed(1);
     }
     std::filesystem::remove_all(tmpDir, ec);

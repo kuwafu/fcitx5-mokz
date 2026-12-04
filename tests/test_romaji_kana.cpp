@@ -39,6 +39,71 @@ MOKZ_TEST(RomajiBasicAndSokuon) {
     EXPECT_EQ(out, std::string("にほん"));
 }
 
+MOKZ_TEST(Issue5RomajiConsecutiveConsonantsBackspaceAndConvert) {
+    mokz::RomajiConverter rc;
+
+    // 1. 子音連続 ("ks") -> 後ろ削除 (BS) -> 母音追加 ('a') で先頭がアルファベット残りせず "か" になること
+    {
+        auto r1 = rc.feed('k');
+        EXPECT_TRUE(r1.committedKana.empty());
+        EXPECT_EQ(r1.pendingAscii, std::string("k"));
+
+        auto r2 = rc.feed('s');
+        EXPECT_TRUE(r2.committedKana.empty());
+        EXPECT_EQ(r2.pendingAscii, std::string("ks"));
+
+        EXPECT_TRUE(rc.backspace());
+        EXPECT_EQ(rc.pending(), std::string("k"));
+
+        auto r3 = rc.feed('a');
+        EXPECT_EQ(r3.committedKana, std::string("か"));
+        EXPECT_TRUE(r3.pendingAscii.empty());
+    }
+
+    // 2. 3文字連続子音 ("shk") -> 後ろ削除 -> 'a' で "しゃ" になること
+    {
+        rc.clear();
+        EXPECT_TRUE(rc.feed('s').committedKana.empty());
+        EXPECT_TRUE(rc.feed('h').committedKana.empty());
+        auto rk = rc.feed('k');
+        EXPECT_TRUE(rk.committedKana.empty());
+        EXPECT_EQ(rk.pendingAscii, std::string("shk"));
+        EXPECT_TRUE(rc.backspace());
+        EXPECT_EQ(rc.pending(), std::string("sh"));
+        auto ra = rc.feed('a');
+        EXPECT_EQ(ra.committedKana, std::string("しゃ"));
+        EXPECT_TRUE(ra.pendingAscii.empty());
+    }
+
+    // 3. 3連子音 ("kst") -> BS 2回 -> 'u' で "く"、また BS なしで 'a' なら "kさ"
+    {
+        rc.clear();
+        (void)rc.feed('k');
+        (void)rc.feed('s');
+        (void)rc.feed('t');
+        EXPECT_TRUE(rc.backspace());
+        EXPECT_TRUE(rc.backspace());
+        auto ru = rc.feed('u');
+        EXPECT_EQ(ru.committedKana, std::string("く"));
+        EXPECT_TRUE(ru.pendingAscii.empty());
+
+        rc.clear();
+        (void)rc.feed('k');
+        (void)rc.feed('s');
+        auto ra = rc.feed('a');
+        EXPECT_EQ(ra.committedKana, std::string("kさ"));
+        EXPECT_TRUE(ra.pendingAscii.empty());
+    }
+
+    // 4. "kn" のまま flush すると末尾 'n' が "ん" になること ("kん")
+    {
+        rc.clear();
+        (void)rc.feed('k');
+        (void)rc.feed('n');
+        EXPECT_EQ(rc.flush(), std::string("kん"));
+    }
+}
+
 MOKZ_TEST(KanaUtilsTransformations) {
     EXPECT_EQ(mokz::KanaUtils::countUtf8Chars("日本語テスト"), size_t{6});
     EXPECT_EQ(mokz::KanaUtils::substrByUtf8Char("日本語テスト", 1, 3), std::string("本語テ"));

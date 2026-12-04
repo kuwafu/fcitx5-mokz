@@ -5,14 +5,6 @@
 
 namespace mokz {
 
-namespace {
-
-bool isTempAsciiContinueChar(char c) noexcept {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
-}
-
-} // namespace
-
 MokzSession::MokzSession(EngineRuntime& runtime)
     : runtime_(runtime),
       ownedWorkspace_(std::make_unique<EngineWorkspace>()),
@@ -81,7 +73,26 @@ void MokzSession::flushPending() {
     }
 
     flushPendingAtCursor();
-    if (currentMode_ == ImeMode::INPUTTING) {
+    if (currentMode_ == ImeMode::INPUTTING && !tempAsciiMode_) {
+        updateInputtingSuggestions();
+    }
+}
+
+void MokzSession::restoreInputtingText(std::string preedit, int charPos) {
+    resetInternal();
+    currentPreedit_ = std::move(preedit);
+    const int totalChars = static_cast<int>(KanaUtils::countUtf8Chars(currentPreedit_));
+    charPos_ = std::clamp(charPos, 0, totalChars);
+    currentMode_ = ImeMode::INPUTTING;
+    tempAsciiMode_ = false;
+    showCandidatePopup_ = false;
+}
+
+void MokzSession::exitTempAsciiMode() {
+    if (!tempAsciiMode_) return;
+    tempAsciiMode_ = false;
+    romajiConverter_.clear();
+    if (currentMode_ == ImeMode::INPUTTING && hasComposition()) {
         updateInputtingSuggestions();
     }
 }
@@ -101,15 +112,42 @@ void MokzSession::insertConfirmedAtCursor(std::string_view s) {
     charPos_ = std::clamp(charPos_, 0, totalChars);
 }
 
-void MokzSession::updateTempAsciiAfterErase() {
-    if (!tempAsciiMode_) return;
-    if (charPos_ <= 0) {
-        tempAsciiMode_ = false;
+void MokzSession::reabsorbTrailingRomajiPrefix() {
+    if (tempAsciiMode_ || !romajiConverter_.pending().empty() || charPos_ <= 0) {
         return;
     }
-    const uint32_t prevCp = KanaUtils::charAtUtf8Index(currentPreedit_, charPos_ - 1);
-    if (prevCp > 0x7E || !isTempAsciiContinueChar(static_cast<char>(prevCp))) {
-        tempAsciiMode_ = false;
+
+    const size_t cursorByte = KanaUtils::charIndexToByteOffset(currentPreedit_, charPos_);
+    if (cursorByte == 0) return;
+
+    size_t maxAscii = 0;
+    while (maxAscii < 3 && maxAscii < cursorByte) {
+        const char ch = currentPreedit_[cursorByte - 1 - maxAscii];
+        if (ch >= 'a' && ch <= 'z') {
+            ++maxAscii;
+        } else {
+            break;
+        }
+    }
+    if (maxAscii == 0) return;
+
+    // 英語単語（例: "GitHub"）の末尾小文字を誤吸収しないよう、
+    // プレフィックス直前の文字が ASCII でない（先頭または日本語文字の直後）場合のみ復元する。
+    for (size_t len = maxAscii; len >= 1; --len) {
+        const size_t startByte = cursorByte - len;
+        if (startByte > 0) {
+            const unsigned char before = static_cast<unsigned char>(currentPreedit_[startByte - 1]);
+            if ((before & 0x80u) == 0u) {
+                continue;
+            }
+        }
+        const std::string_view candidate(currentPreedit_.data() + startByte, len);
+        if (romajiConverter_.isValidPendingPrefix(candidate)) {
+            romajiConverter_.setPending(candidate);
+            currentPreedit_.erase(startByte, len);
+            charPos_ -= static_cast<int>(len);
+            return;
+        }
     }
 }
 
@@ -136,9 +174,9 @@ std::string MokzSession::makeDisplayedTextForCommit() const {
                         : currentSegments_[i].word;
                 display += w;
             }
-            const std::string& pending = romajiConverter_.pending();
-            if (!pending.empty()) {
-                display += (pending == "n") ? "ん" : pending;
+            const std::string trailing = romajiConverter_.previewFlush();
+            if (!trailing.empty()) {
+                display += trailing;
             }
         } else if (hasSelectedCandidate && !chosen.empty()) {
             display = chosen;
@@ -442,13 +480,35 @@ void MokzSession::resetInternal() {
     currentMode_         = ImeMode::INPUTTING;
 }
 
-void MokzSession::insertShiftUppercase(char c) {
-    if (romajiConverter_.pending() == "n") {
-        insertConfirmedAtCursor("ん");
+void MokzSession::enterTempAsciiWithUppercase(char c) {
+    // Issue #8 (MS-IME 準拠):
+    // Shift + 大文字入力時は直前の日本語文を確定せず未確定のまま保持し、
+    // 確定・キャンセルされるまで一時英語入力モード（tempAsciiMode_ = true）へ完全に切り替える。
+    if (currentMode_ == ImeMode::CONVERT_STAGE1 || currentMode_ == ImeMode::CONVERT_STAGE2) {
+        std::string preserved = makeDisplayedTextForCommit();
+        currentSegments_.clear();
+        currentSegmentCandidates_.clear();
+        candidateCharLengths_.clear();
+        currentCandidateIsWhole_.clear();
+        forcedBoundaries_.clear();
+        focusedSegmentIndex_ = 0;
+        selectedIndex_       = 0;
+        segmentEdited_       = false;
+        stage1FromPending_   = false;
+        showCandidatePopup_  = false;
         romajiConverter_.clear();
-    } else if (!romajiConverter_.pending().empty()) {
+
+        currentMode_    = ImeMode::INPUTTING;
+        currentPreedit_ = std::move(preserved);
+        charPos_        = static_cast<int>(KanaUtils::countUtf8Chars(currentPreedit_));
+    } else {
         flushPendingAtCursor();
+        currentSegmentCandidates_.clear();
+        currentCandidateIsWhole_.clear();
+        showCandidatePopup_ = false;
+        selectedIndex_      = 0;
     }
+
     const char buf[2] = {c, '\0'};
     insertConfirmedAtCursor(std::string_view(buf, 1));
     rawInput_ += c;
@@ -692,7 +752,7 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
                 romajiConverter_.backspace();
                 if (currentPreedit_.empty() && romajiConverter_.pending().empty()) {
                     resetInternal();
-                } else {
+                } else if (!tempAsciiMode_) {
                     updateInputtingSuggestions();
                 }
                 return snapshot(true);
@@ -702,11 +762,13 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
                 if (charPos_ > 0) {
                     KanaUtils::eraseUtf8CharAt(currentPreedit_, charPos_ - 1);
                     --charPos_;
-                    updateTempAsciiAfterErase();
+                    if (!tempAsciiMode_) {
+                        reabsorbTrailingRomajiPrefix();
+                    }
                 }
                 if (currentPreedit_.empty() && romajiConverter_.pending().empty()) {
                     resetInternal();
-                } else {
+                } else if (!tempAsciiMode_) {
                     updateInputtingSuggestions();
                 }
                 return snapshot(true);
@@ -721,11 +783,13 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
                     romajiConverter_.clear();
                 } else if (charPos_ < totalChars) {
                     KanaUtils::eraseUtf8CharAt(currentPreedit_, charPos_);
-                    updateTempAsciiAfterErase();
+                    if (!tempAsciiMode_) {
+                        reabsorbTrailingRomajiPrefix();
+                    }
                 }
                 if (currentPreedit_.empty() && romajiConverter_.pending().empty()) {
                     resetInternal();
-                } else {
+                } else if (!tempAsciiMode_) {
                     updateInputtingSuggestions();
                 }
                 return snapshot(true);
@@ -735,13 +799,56 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
 
         if ((isLeft || isRight) && !hasCtrl && !hasAlt) {
             if (hasComposition()) {
-                tempAsciiMode_ = false;
                 flushPendingAtCursor();
                 const int totalChars = static_cast<int>(KanaUtils::countUtf8Chars(currentPreedit_));
                 charPos_ = std::clamp(charPos_ + (isRight ? 1 : -1), 0, totalChars);
-                updateInputtingSuggestions();
+                if (!tempAsciiMode_) {
+                    updateInputtingSuggestions();
+                }
                 return snapshot(true);
             }
+            return snapshot(false);
+        }
+
+        // 一時英語入力モード（Issue #8）: 確定・キャンセルまで英語入力を維持し、
+        // Space は半角スペース挿入、印字可能 ASCII（記号含む）はそのままリテラル挿入する。
+        if (tempAsciiMode_) {
+            if (isSpace && !hasCtrl && !hasAlt &&
+                (!currentPreedit_.empty() || !romajiConverter_.pending().empty())) {
+                insertConfirmedAtCursor(" ");
+                rawInput_ += ' ';
+                return snapshot(true);
+            }
+
+            if (isEnter && (!currentPreedit_.empty() || !romajiConverter_.pending().empty())) {
+                flushPendingAtCursor();
+                std::string commitStr = currentPreedit_;
+                resetInternal(); // 確定と同時に tempAsciiMode_ = false へ自動復帰
+                return snapshot(true, std::move(commitStr));
+            }
+
+            if (isEscape) {
+                if (!currentPreedit_.empty() || !romajiConverter_.pending().empty()) {
+                    resetInternal();
+                    return snapshot(true);
+                }
+                return snapshot(false);
+            }
+
+            if (isShiftUppercaseLetter) {
+                const char buf[2] = {shiftUppercaseChar, '\0'};
+                insertConfirmedAtCursor(std::string_view(buf, 1));
+                rawInput_ += shiftUppercaseChar;
+                return snapshot(true);
+            }
+
+            if (!hasCtrl && !hasAlt && isPrintable) {
+                const char buf[2] = {ev.ascii, '\0'};
+                insertConfirmedAtCursor(std::string_view(buf, 1));
+                rawInput_ += ev.ascii;
+                return snapshot(true);
+            }
+
             return snapshot(false);
         }
 
@@ -805,23 +912,15 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
         }
 
         if (isShiftUppercaseLetter) {
-            insertShiftUppercase(shiftUppercaseChar);
-            currentMode_ = ImeMode::INPUTTING;
-            updateInputtingSuggestions();
+            enterTempAsciiWithUppercase(shiftUppercaseChar);
             return snapshot(true);
         }
 
         if (!hasCtrl && !hasAlt && isPrintable) {
             rawInput_ += ev.ascii;
-            if (tempAsciiMode_ && isTempAsciiContinueChar(ev.ascii)) {
-                const char buf[2] = {ev.ascii, '\0'};
-                insertConfirmedAtCursor(std::string_view(buf, 1));
-            } else {
-                tempAsciiMode_ = false;
-                auto res = romajiConverter_.feed(ev.ascii);
-                if (!res.committedKana.empty()) {
-                    insertConfirmedAtCursor(res.committedKana);
-                }
+            auto res = romajiConverter_.feed(ev.ascii);
+            if (!res.committedKana.empty()) {
+                insertConfirmedAtCursor(res.committedKana);
             }
             updateInputtingSuggestions();
             return snapshot(true);
@@ -903,11 +1002,10 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
         }
 
         if (isShiftUppercaseLetter) {
-            // 確定前の次文字入力時は選択中候補をその場で強制確定し、新しい文字から新規 INPUTTING を開始する
-            std::string committed = commitStage1Selection();
-            insertShiftUppercase(shiftUppercaseChar);
-            updateInputtingSuggestions();
-            return snapshot(true, std::move(committed));
+            // Issue #8: Shift + 大文字入力時は直前の選択文字列を確定せず未確定のまま保持し、
+            // 一時英語入力モードへ切り替える。
+            enterTempAsciiWithUppercase(shiftUppercaseChar);
+            return snapshot(true);
         }
 
         if (!hasCtrl && !hasAlt && isPrintable) {
@@ -1168,11 +1266,10 @@ SessionOutput MokzSession::handleKeyEvent(const KeyEvent& ev) {
         }
 
         if (isShiftUppercaseLetter) {
-            // 確定前の次文字入力時は現在変換中のテキストを強制確定し、新しい文字から新規 INPUTTING を開始する
-            std::string committed = commitCurrentSelection();
-            insertShiftUppercase(shiftUppercaseChar);
-            updateInputtingSuggestions();
-            return snapshot(true, std::move(committed));
+            // Issue #8: Shift + 大文字入力時は現在変換中のテキストを確定せず未確定のまま保持し、
+            // 一時英語入力モードへ切り替える。
+            enterTempAsciiWithUppercase(shiftUppercaseChar);
+            return snapshot(true);
         }
 
         if (!hasCtrl && !hasAlt && isPrintable) {
@@ -1247,6 +1344,14 @@ bool MokzSession::wouldConsume(const KeyEvent& ev) const noexcept {
         if (isBackSpace && !hasCtrl && !hasAlt) return hasText;
         if (isDelete) return hasText;
         if ((isLeft || isRight) && !hasCtrl && !hasAlt) return hasComposition();
+        if (tempAsciiMode_) {
+            if (isSpace && !hasCtrl && !hasAlt && hasText) return true;
+            if (isEnter && hasText) return true;
+            if (isEscape) return hasText;
+            if (isShiftUppercaseLetter) return true;
+            if (!hasCtrl && !hasAlt && isPrintable) return true;
+            return false;
+        }
         if (isTab && hasText) return true;
         if ((isDown || isPageDown) && hasCandidates) return true;
         if (isSpace && hasText) return true;

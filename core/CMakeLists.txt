@@ -1,5 +1,6 @@
 set(MOKZ_CORE_SOURCES
     src/engine_runtime.cpp
+    src/nlp/single_kanji_dict.cpp
     src/session/mokz_session.cpp
 )
 

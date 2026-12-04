@@ -3,6 +3,7 @@
 #include "mokz/engine_runtime.hpp"
 #include "mokz/input/kana_utils.hpp"
 #include "mokz/nlp/engine_workspace.hpp"
+#include "mokz/nlp/single_kanji_dict.hpp"
 #include "mokz/nlp/viterbi.hpp"
 #include <algorithm>
 #include <set>
@@ -129,10 +130,15 @@ public:
             }
         }
 
-        // 5. 確定済みひらがなのカタカナ／そのまま表記フォールバック
+        // 5. 確定済みひらがなのカタカナ／そのまま表記フォールバックおよび単漢字候補補完
         if (!hasPending && !evalYomi.empty()) {
             pushCandidate(KanaUtils::applyFnConversion(evalYomi, rawInput, FnKey::F7));
             pushCandidate(evalYomi);
+            if (outCandidates.size() < kMaxInputtingSuggestions) {
+                SingleKanjiDict::forEachKanji(evalYomi, 12, [&](std::string_view k) {
+                    pushCandidate(std::string(k));
+                });
+            }
         }
     }
 
@@ -143,7 +149,7 @@ public:
         const std::string& rawInput,
         const std::vector<ViterbiSegment>& currentSegments,
         int focusedSegmentIndex,
-        bool /*segmentEdited*/,
+        bool segmentEdited,
         std::vector<std::string>& outCandidates,
         std::vector<int>& outCandidateCharLengths,
         std::vector<bool>& outIsWhole)
@@ -261,9 +267,35 @@ public:
             }
         }
 
-        // 7. ひらがな・カタカナ表記フォールバック
+        // 7. ひらがな・カタカナ表記フォールバック（大量の単漢字候補に押し出されないよう先に配置）
         pushCandidate(activeSeg.yomi);
         pushCandidate(KanaUtils::applyFnConversion(activeSeg.yomi, "", FnKey::F7));
+
+        // 8. 単漢字変換候補（Issue #7: 組み込み SingleKanjiDict から音訓・語幹単漢字を展開）
+        //    - 単一文節変換または文節伸縮編集時は全候補を展開（最大 kMaxConversionCandidates まで）
+        //    - 連文節変換の初期フォーカス時はコンパクト枠（最大 24 件）で応答性・一覧性を両立
+        {
+            const size_t singleKanjiLimit =
+                (currentSegments.size() == 1 || segmentEdited)
+                    ? kMaxConversionCandidates
+                    : 24;
+            SingleKanjiDict::forEachKanji(activeSeg.yomi, singleKanjiLimit, [&](std::string_view k) {
+                pushCandidate(std::string(k));
+            });
+
+            // 助詞・助動詞付き文節（例: "きを" -> stemYomi="き", suffixWord="を"）の語幹単漢字候補も補完
+            if (!suffixWord.empty() && stemYomi != activeSeg.yomi) {
+                const size_t stemLimit =
+                    (currentSegments.size() == 1 || segmentEdited) ? 32 : 12;
+                SingleKanjiDict::forEachKanji(stemYomi, stemLimit, [&](std::string_view k) {
+                    std::string combined;
+                    combined.reserve(k.size() + suffixWord.size());
+                    combined.append(k);
+                    combined.append(suffixWord);
+                    pushCandidate(combined);
+                });
+            }
+        }
     }
 };
 

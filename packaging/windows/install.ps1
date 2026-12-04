@@ -84,6 +84,11 @@ try {
         $srcDataDir = $srcBinDir
     }
 
+    # 配布 ZIP 展開時に引き継がれた Mark of the Web (Zone.Identifier) を解除し、
+    # 実行ファイルや DLL に対するセキュリティ警告ダイアログを抑止する
+    Get-ChildItem -LiteralPath $srcBinDir -Recurse -File -ErrorAction SilentlyContinue |
+        Unblock-File -ErrorAction SilentlyContinue
+
     Write-Host "=== Mokz Japanese IME for Windows インストール ===" -ForegroundColor Cyan
     Write-Host "インストール先: $InstallDir"
 
@@ -129,6 +134,10 @@ try {
     if (Test-Path -LiteralPath $connSrc) {
         Copy-Item -LiteralPath $connSrc -Destination (Join-Path $destDataDir "connection.bin") -Force
     }
+
+    # コピー先に引き継がれた Zone.Identifier (Mark of the Web) を念のため再解除する
+    Get-ChildItem -LiteralPath $InstallDir -Recurse -File -ErrorAction SilentlyContinue |
+        Unblock-File -ErrorAction SilentlyContinue
 
     # AppContainer (UWP / 新メモ帳 / Edge 等) から DLL を読み込めるよう RX 権限を付与
     & icacls.exe $InstallDir /grant "*S-1-15-2-1:(OI)(CI)(RX)" /T /C /Q 2>$null | Out-Null

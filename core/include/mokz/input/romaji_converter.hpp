@@ -26,6 +26,10 @@ public:
 
         std::string committed;
 
+        // 連続子音（例: "ks", "shk"）入力時に先頭文字を即確定文字列へ押し出すと、
+        // 直後に後続を削除して母音を足しても先頭がアルファベットのまま残る（Issue #5）。
+        // 末尾側サフィックスが有効なローマ字プレフィックスであり、かつどのサフィックスも
+        // まだかな確定（完全一致・促音・撥音）できない間は pending_ に保持する。
         while (!pending_.empty()) {
             if (auto it = table_.find(pending_); it != table_.end()) {
                 committed += it->second;
@@ -33,19 +37,13 @@ public:
                 break;
             }
 
-            if (pending_.size() >= 2 && pending_[0] == pending_[1] &&
-                pending_[0] >= 'a' && pending_[0] <= 'z' &&
-                pending_[0] != 'n' && pending_[0] != 'a' && pending_[0] != 'i' &&
-                pending_[0] != 'u' && pending_[0] != 'e' && pending_[0] != 'o') {
+            if (isDoubleConsonantAt(pending_)) {
                 committed += "っ";
                 pending_ = pending_.substr(1);
                 continue;
             }
 
-            if (pending_.size() >= 2 && pending_[0] == 'n' &&
-                pending_[1] != 'a' && pending_[1] != 'i' && pending_[1] != 'u' &&
-                pending_[1] != 'e' && pending_[1] != 'o' && pending_[1] != 'y' &&
-                pending_[1] != 'n') {
+            if (isNBeforeNonVowelAt(pending_)) {
                 committed += "ん";
                 if (pending_[1] == '\'') {
                     pending_ = pending_.substr(2);
@@ -56,6 +54,24 @@ public:
             }
 
             if (isPrefix(pending_)) {
+                break;
+            }
+
+            bool hasResolvableSuffix = false;
+            bool hasPrefixSuffix     = false;
+            for (size_t i = 1; i < pending_.size(); ++i) {
+                const std::string sub = pending_.substr(i);
+                if (table_.find(sub) != table_.end() ||
+                    isDoubleConsonantAt(sub) ||
+                    isNBeforeNonVowelAt(sub)) {
+                    hasResolvableSuffix = true;
+                    break;
+                }
+                if (isPrefix(sub)) {
+                    hasPrefixSuffix = true;
+                }
+            }
+            if (!hasResolvableSuffix && hasPrefixSuffix) {
                 break;
             }
 
@@ -74,16 +90,32 @@ public:
         return false;
     }
 
-    std::string flush() {
-        std::string res;
-        if (pending_ == "n") {
-            res = "ん";
-            pending_.clear();
-        } else {
-            res = pending_;
-            pending_.clear();
+    std::string previewFlush() const {
+        if (!pending_.empty() && pending_.back() == 'n') {
+            return pending_.substr(0, pending_.size() - 1) + "ん";
         }
+        return pending_;
+    }
+
+    std::string flush() {
+        std::string res = previewFlush();
+        pending_.clear();
         return res;
+    }
+
+    bool isValidPendingPrefix(std::string_view s) const {
+        if (s.empty()) return false;
+        for (const auto& [key, val] : table_) {
+            (void)val;
+            if (key.size() > s.size() && key.compare(0, s.size(), s) == 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void setPending(std::string_view s) {
+        pending_.assign(s.data(), s.size());
     }
 
     ConvertResult appendLiteral(char c) {
@@ -150,6 +182,20 @@ public:
 private:
     std::string pending_;
     std::unordered_map<std::string, std::string> table_;
+
+    static bool isDoubleConsonantAt(std::string_view s) noexcept {
+        return s.size() >= 2 && s[0] == s[1] &&
+               s[0] >= 'a' && s[0] <= 'z' &&
+               s[0] != 'n' && s[0] != 'a' && s[0] != 'i' &&
+               s[0] != 'u' && s[0] != 'e' && s[0] != 'o';
+    }
+
+    static bool isNBeforeNonVowelAt(std::string_view s) noexcept {
+        return s.size() >= 2 && s[0] == 'n' &&
+               s[1] != 'a' && s[1] != 'i' && s[1] != 'u' &&
+               s[1] != 'e' && s[1] != 'o' && s[1] != 'y' &&
+               s[1] != 'n';
+    }
 
     bool isPrefix(const std::string& s) const {
         for (const auto& [key, val] : table_) {

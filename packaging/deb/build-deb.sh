@@ -147,7 +147,7 @@ else
       exit 1
     fi
     ARCHIVE_PATH="${WORK_DIR}/fcitx5-mokz-v${VERSION}-x86_64.tar.gz"
-    RELEASE_URL="https://github.com/kuwafu/fcitx5-mokz/releases/download/v${VERSION}/fcitx5-mokz-v${VERSION}-x86_64.tar.gz"
+    RELEASE_URL="https://github.com/kuwafu/mokz/releases/download/v${VERSION}/fcitx5-mokz-v${VERSION}-x86_64.tar.gz"
     echo "リリースアーカイブを取得しています: ${RELEASE_URL}"
     curl -fsSL -o "$ARCHIVE_PATH" "$RELEASE_URL"
     if [ -n "$RELEASE_SHA256" ] && command -v sha256sum >/dev/null 2>&1; then
@@ -197,8 +197,8 @@ Version: ${VERSION}
 Section: utils
 Priority: optional
 Architecture: ${ARCH}
-Maintainer: Kuwafu <https://github.com/kuwafu/fcitx5-mokz>
-Homepage: https://github.com/kuwafu/fcitx5-mokz
+Maintainer: Kuwafu <https://github.com/kuwafu/mokz>
+Homepage: https://github.com/kuwafu/mokz
 Depends: fcitx5, libc6 (>= 2.33)
 Installed-Size: ${INSTALLED_SIZE}
 Description: Japanese IME addon for Fcitx5
