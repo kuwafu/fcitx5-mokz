@@ -28,8 +28,8 @@ C++20 ネイティブ実装の共通変換コア（`mokz_core`）に、ゼロコ
 ### 3. 完全ローカル・省フットプリント
 - クラウド通信や巨大ランタイム（Python / Electron / JVM 等）を一切必要としない純粋な C++20 ネイティブ実装です。`marisa-trie` も静的リンクしており、外部ライブラリ依存を最小化しています。
 - バイナリサイズも極めて軽量です（Windows x64/x86 Release ビルド実測・静的 CRT `/MT` および `/guard:cf` 込み）：
-  - `mokz_server.exe`（x64 変換サーバー）: 約 820 KiB
-  - `mokz_tsf_x64.dll`（64bit TSF TIP）: 約 273 KiB
+  - `mokz_server.exe`（x64 変換サーバー）: 約 896 KiB
+  - `mokz_tsf_x64.dll`（64bit TSF TIP）: 約 275 KiB
   - `mokz_tsf_x86.dll`（32bit TSF TIP）: 約 226 KiB
 - 同梱モデルデータ（計約 68.3 MiB）およびユーザー学習履歴（減衰スコア付き `HistoryManager`）はすべてローカルに完結します。
 
@@ -45,20 +45,20 @@ C++20 ネイティブ実装の共通変換コア（`mokz_core`）に、ゼロコ
 
 ---
 
-## インストール手順（v1.1.1）
+## インストール手順（v1.1.2）
 
 最新の配布ファイルは [GitHub Releases](https://github.com/kuwafu/mokz/releases) からダウンロードできます。
 
 | 対象環境 | 配布ファイル |
 | --- | --- |
-| **Windows 10 / 11 (x64)** | `fcitx5-mokz-v1.1.1-windows-x64.zip` |
-| **Ubuntu / Debian (amd64)** | `fcitx5-mokz_1.1.1_amd64.deb` |
-| **Linux 汎用 (Fedora / Ubuntu / Arch / x86_64)** | `fcitx5-mokz-v1.1.1-x86_64.tar.gz` |
-| **Linux ソースコード版（ローカルビルド）** | `fcitx5-mokz-v1.1.1-source.tar.gz` |
+| **Windows 10 / 11 (x64)** | `fcitx5-mokz-v1.1.2-windows-x64.zip` |
+| **Ubuntu / Debian (amd64)** | `fcitx5-mokz_1.1.2_amd64.deb` |
+| **Linux 汎用 (Fedora / Ubuntu / Arch / x86_64)** | `fcitx5-mokz-v1.1.2-x86_64.tar.gz` |
+| **Linux ソースコード版（ローカルビルド）** | `fcitx5-mokz-v1.1.2-source.tar.gz` |
 
 ### Windows 10 / 11 (x64)
 
-1. [Releases](https://github.com/kuwafu/mokz/releases) から `fcitx5-mokz-v1.1.1-windows-x64.zip` をダウンロードし、任意のフォルダへ**すべて展開（解凍）**します（ZIP の中から直接実行せず、必ず展開してください）。
+1. [Releases](https://github.com/kuwafu/mokz/releases) から `fcitx5-mokz-v1.1.2-windows-x64.zip` をダウンロードし、任意のフォルダへ**すべて展開（解凍）**します（ZIP の中から直接実行せず、必ず展開してください）。
 2. 展開したフォルダ直下にある `install.bat` をダブルクリックします。
    - **Windows Defender SmartScreen（「Windows によって PC が保護されました」）が表示された場合**: 「**詳細情報**」をクリックし、「**実行**」を選択してください。
    - ユーザーアカウント制御（UAC）の昇格ダイアログで「**はい**」を選択すると、インストーラー（`install.ps1`）が展開ファイルおよびインストール先へ自動で `Unblock-File` を適用したうえで、`C:\Program Files\Mokz` への配置・x64/x86 TSF DLL 登録・常駐変換サーバー起動までを一括で行います。
@@ -69,17 +69,17 @@ C++20 ネイティブ実装の共通変換コア（`mokz_core`）に、ゼロコ
 
 #### Ubuntu / Debian 系（`.deb` パッケージ）
 
-[Releases](https://github.com/kuwafu/mokz/releases) から `fcitx5-mokz_1.1.1_amd64.deb` をダウンロードしてインストールします（`/usr/lib/x86_64-linux-gnu/fcitx5/` および `/usr/share/fcitx5/` に配置されます）。
+[Releases](https://github.com/kuwafu/mokz/releases) から `fcitx5-mokz_1.1.2_amd64.deb` をダウンロードしてインストールします（`/usr/lib/x86_64-linux-gnu/fcitx5/` および `/usr/share/fcitx5/` に配置されます）。
 
 ```bash
-sudo apt install ./fcitx5-mokz_1.1.1_amd64.deb
+sudo apt install ./fcitx5-mokz_1.1.2_amd64.deb
 ```
 
 手元のリリースアーカイブやローカルビルド成果物から `.deb` を生成することもできます：
 
 ```bash
 # リリースアーカイブから生成
-./packaging/deb/build-deb.sh --archive /path/to/fcitx5-mokz-v1.1.1-x86_64.tar.gz
+./packaging/deb/build-deb.sh --archive /path/to/fcitx5-mokz-v1.1.2-x86_64.tar.gz
 
 # ローカルビルド成果物から生成
 ./packaging/deb/build-deb.sh --from-build --build-dir ./build --data-dir /usr/share/fcitx5/mokz
@@ -97,12 +97,12 @@ makepkg -si
 
 #### 汎用バイナリアーカイブ（Fedora / Ubuntu / Arch 共通 / x86_64）
 
-[Releases](https://github.com/kuwafu/mokz/releases) から `fcitx5-mokz-v1.1.1-x86_64.tar.gz` をダウンロードして実行します（`/usr/lib64/fcitx5/` や `/usr/lib/x86_64-linux-gnu/fcitx5/` 等を自動判別して配置します）。
+[Releases](https://github.com/kuwafu/mokz/releases) から `fcitx5-mokz-v1.1.2-x86_64.tar.gz` をダウンロードして実行します（`/usr/lib64/fcitx5/` や `/usr/lib/x86_64-linux-gnu/fcitx5/` 等を自動判別して配置します）。
 
 ```bash
-F=$(find . ~/Downloads ~/ダウンロード -maxdepth 1 -name "fcitx5-mokz-v1.1.1-x86_64.tar.gz" 2>/dev/null | head -n1) && \
+F=$(find . ~/Downloads ~/ダウンロード -maxdepth 1 -name "fcitx5-mokz-v1.1.2-x86_64.tar.gz" 2>/dev/null | head -n1) && \
 tar -xzf "$F" && \
-cd fcitx5-mokz-v1.1.1-x86_64 && \
+cd fcitx5-mokz-v1.1.2-x86_64 && \
 sudo ./install.sh
 ```
 
@@ -120,25 +120,26 @@ sudo ./install.sh
 
 ## 主な機能・操作キーバインド
 
-- **高精度な連文節変換・予測候補・単漢字変換**:
+- **高精度な連文節変換・予測候補・単漢字／数詞／記号変換**:
   - 1 回目の `Space` で自動文節区切り変換を開始し、`Tab` / `↓` の予測候補選択と分離。
-  - 単一文節・連文節・送り仮名除外語幹（例: `ちい` → `小`、`うつく` → `美`）を含む **3,726 読みの単漢字変換候補**を標準搭載。
-  - 1 文字目の未確定子音（例: `k`）からの前方一致リアルタイム予測、および単一単語変換時の辞書全展開（最大 200 件・重複排除）に対応。
-- **`Shift + 大文字` による一時英語入力モード（MS-IME 準拠）**:
+  - 通常の変換候補リスト末尾に **「単漢字...」専用枠**を配置し、選択・決定時に **3,726 読みの単漢字変換候補**（送り仮名除外語幹 `ちい` → `小`、`うつく` → `美` 等を含む）へ展開します。候補数が 1 列（9 件）を超えて 2 列目以降へ進むと、最大 **4 列 × 9 行のコンパクトな複数列グリッド表示**へ展開し、`←` / `→` キーで列移動できます。
+  - 数詞・助数詞（`いちわ` → `一羽`・`1羽` 等）および複数桁漢数字（`一万五千七百` 等）の一括変換、さらに括弧・記号類（`かっこ` / `にじゅうかぎかっこ` / `きごう` → `『』`・`【】`・`〈〉`・`《》`・`〔〕`・`・`・`※`・`〒` 等）の変換に対応。
+  - 1 文字目の未確定子音（例: `k`）からの前方一致リアルタイム予測に対応。
+- **`Shift + 大文字` による一時英語入力モード & 日英自動境界判別**:
   - 入力中・変換中・予測選択中のいずれからでも、`Shift + 英字 (A-Z)` を入力すると**直前の未確定日本語文を確定せずそのまま保持**し、IME を一時英語入力モードへ切り替えます（Windows タスクバー表示も「A」へ連動）。
-  - 確定されるまで半角英数字・半角スペース・記号をそのまま入力でき、`Enter` で確定した瞬間に自動で日本語入力（「あ」）へ復帰します。
+  - 確定されるまで半角英数字・半角スペース・記号をそのまま入力でき、`Enter` で確定した瞬間に自動で日本語入力（「あ」）へ復帰します。また、大文字起点の英語語幹に日本語ローマ字を続けて入力した場合（例: `GitHubwo` → `GitHubを`、`Windowsnosettei` → `Windowsの設定`）、境界を自動判別してシームレスに日本語入力・変換へ移行します。
 - **未確定状態を維持したままの「半角/全角」切替**:
-  - 確定前に `半角/全角`（または US 配列の `Alt + \``）を押しても未確定コンポジションを破棄・強制確定せず、そのまま英数入力⇔かな入力をシームレスに切り替えられます。
+  - 確定前に `半角/全角`（または US 配列の `Alt + \``）を押しても未確定コンポジションを破棄・強制確定せず、そのまま英数入力⇔かな入力をシームレスに切り替えられます（管理者権限の Windows 11 モダンアプリにも対応）。
 
 | キー | 動作 |
 | --- | --- |
 | `Space` | 自動文節区切り変換を開始（変換中は次候補へ移動） |
 | `Tab` / `Shift + Tab` | 予測候補リストの選択移動（前候補・次候補） |
-| `←` / `→` | 入力中はカーソル移動、変換中は縦棒キャレットを末尾に保ったまま文節選択移動 |
+| `←` / `→` | 入力中はカーソル移動、変換中は文節選択移動（複数列グリッド展開中は列移動） |
 | `Shift + ←` / `Shift + →` | 変換中のフォーカス文節境界を手動伸縮（後続のみ局所再分割） |
 | `↑` / `↓` / `PageUp` / `PageDown` | 候補の選択移動・ページ切り替え |
-| `1` 〜 `9`（候補選択中） | 現在ページ内の候補を番号で即時確定 |
-| `Enter` | 確定（一時英語入力モード中なら確定と同時に日本語入力へ自動復帰） |
+| `Tab + 1` 〜 `9`（候補表示中） | 現在列の候補を番号で即時確定（単体数字キーは通常の数字入力） |
+| `Enter` | 確定（「単漢字...」枠選択時は単漢字一覧へ展開、一時英語入力モード中は確定と同時に日本語入力へ復帰） |
 | `BackSpace`（変換・予測選択中） | 表示中の変換テキストの末尾 1 文字を削除してその場で確定 |
 | `Shift + 英字 (A-Z)` | 未確定日本語を保持したまま一時英語入力モードへ切替 |
 | `半角/全角` / `Alt + \`` | 未確定コンポジションを保持したまま日本語（あ）⇔ 英数（A）切替 |
@@ -155,8 +156,8 @@ sudo ./install.sh
 ```text
 mokz/
 ├── core/                       # OS・UI 非依存の純粋 C++20 共通コア (mokz_core)
-│   ├── include/mokz/           #   RomajiConverter, MokzSession, CandidateBuilder, SingleKanjiDict, ViterbiEngine, HistoryManager
-│   └── src/                    #   セッション状態機械・組み込み単漢字辞書・POSIX/Win32 パス抽象化
+│   ├── include/mokz/           #   RomajiConverter, MokzSession, CandidateBuilder, SingleKanjiDict, NumberConverter, SymbolDict, EnglishJapaneseSplitter, ViterbiEngine, HistoryManager
+│   └── src/                    #   セッション状態機械・組み込み単漢字/数詞/記号辞書・日英境界判別・POSIX/Win32 パス抽象化
 ├── third_party/
 │   ├── hp-ime/                 # ゼロコピー mmap・Stage1 (MARISA + 4-gram KenLM)・Stage2 (INT8 GRU + SIMD TU 分離)
 │   └── marisa/                 # marisa-trie (静的リンク)
@@ -166,7 +167,8 @@ mokz/
 │       ├── ipc/                #   Named Pipe バイナリ IPC (AppContainer SDDL・二段認証・タイムアウト/CB)
 │       ├── server/             #   常駐変換サーバー mokz_server.exe (x64, 接続別 EngineWorkspace 並列変換)
 │       ├── tsf/                #   薄い TSF TIP DLL (mokz_tsf_x64.dll / mokz_tsf_x86.dll, コア非リンク)
-│       └── cli/                #   IPC 診断・E2E・並列ストレステスト用 CLI (mokz_ipc_cli.exe)
+│       ├── cli/                #   IPC 診断・E2E・並列ストレステスト用 CLI (mokz_ipc_cli.exe)
+│       └── bench/              #   SIMD・辞書ロード・変換/IPC レイテンシ実測ベンチマーク CLI (mokz_bench.exe)
 ├── dict_tools/                 # 辞書統合スクリプト (Mozc + single_kanji.tsv + SKK)
 ├── packaging/                  # Windows ZIP インストーラー / .deb / Arch PKGBUILD / Linux install.sh
 └── tests/                      # 外部依存ゼロの CTest 単体・並列・IPC・TSF ロジックテスト群
@@ -200,7 +202,7 @@ Visual Studio 2022（C++ デスクトップ開発ワークロード + CMake）�
 git clone https://github.com/kuwafu/mokz.git
 cd mokz
 
-# 1. Windows x64 Release (Core + IPC + Server + CLI + TSF x64 + 全 7 CTest)
+# 1. Windows x64 Release (Core + IPC + Server + CLI + TSF x64 + 全 8 CTest)
 cmake --preset win-x64-release
 cmake --build --preset win-x64-release
 ctest --preset win-x64-release -V
@@ -209,6 +211,9 @@ ctest --preset win-x64-release -V
 cmake --preset win-x86-tsf-release
 cmake --build --preset win-x86-tsf-release
 ctest --preset win-x86-tsf-release -V
+
+# (任意) ベンチマーク CLI (mokz_bench.exe) をビルドする場合:
+#   -DMOKZ_BUILD_WIN_BENCH=ON を指定して構成・ビルドします。
 ```
 
 ---

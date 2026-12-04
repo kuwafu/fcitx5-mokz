@@ -2,7 +2,7 @@
 set -euo pipefail
 
 PKG_NAME="fcitx5-mokz"
-VERSION="${VERSION:-1.1.1}"
+VERSION="${VERSION:-1.1.2}"
 ARCH="amd64"
 RELEASE_SHA256=""
 

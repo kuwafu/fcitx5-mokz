@@ -10,8 +10,8 @@
 
 ## インストール方法
 
-    tar -xzf fcitx5-mokz-v1.1.1-x86_64.tar.gz
-    cd fcitx5-mokz-v1.1.1-x86_64
+    tar -xzf fcitx5-mokz-v1.1.2-x86_64.tar.gz
+    cd fcitx5-mokz-v1.1.2-x86_64
     sudo ./install.sh
     fcitx5 -r -d
 
